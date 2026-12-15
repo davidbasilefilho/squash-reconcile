@@ -162,6 +162,25 @@ export const parentsOf = (repo: GitRepo, commit: string) =>
     Effect.map((line) => line.split(" ").slice(1)),
   )
 
+const refspec = (name: string) => `+refs/heads/${name}:refs/remotes/origin/${name}`
+
+const tracking = (repo: GitRepo, name: string) =>
+  git(repo, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    "--end-of-options",
+    `refs/remotes/origin/${name}`,
+  ]).pipe(
+    Effect.flatMap((result) =>
+      result.code !== 0
+        ? Effect.succeed(undefined)
+        : fullSha.test(result.stdout.trim())
+          ? Effect.succeed(result.stdout.trim())
+          : Effect.fail(new GitError({ detail: `Unexpected object id for ${name}` })),
+    ),
+  )
+
 /**
  * Fetches `refs/heads/<name>` into `refs/remotes/origin/<name>`. Returns the commit, or undefined
  * when the remote has no such branch.
@@ -173,7 +192,7 @@ export const fetchBranch = (repo: GitRepo, name: string) =>
       "--no-tags",
       "--quiet",
       "origin",
-      `+refs/heads/${name}:refs/remotes/origin/${name}`,
+      refspec(name),
     ])
     if (result.code !== 0) {
       if (/couldn't find remote ref/i.test(result.stderr)) return undefined
@@ -184,43 +203,86 @@ export const fetchBranch = (repo: GitRepo, name: string) =>
     return yield* resolve(repo, `refs/remotes/origin/${name}`)
   })
 
-/** Discards any half-finished merge and puts the work tree on the commit, detached and clean. */
-export const checkout = (repo: GitRepo, commit: string) =>
+/**
+ * Fetches several branches in one round trip and returns each one's commit, or undefined for a
+ * branch the remote does not have. A single fetch fails as a whole when one ref is missing, so only
+ * then does it fall back to one fetch per branch.
+ */
+export const fetchBranches = (repo: GitRepo, names: ReadonlyArray<string>) =>
   Effect.gen(function* () {
-    yield* git(repo, ["merge", "--abort"])
-    yield* gitOut(repo, ["checkout", "--quiet", "--detach", "--force", commit])
-    yield* gitOut(repo, ["clean", "--quiet", "-fd"])
+    const unique = [...new Set(names)]
+    const heads = new Map<string, string | undefined>()
+    if (unique.length === 0) return heads
+    const result = yield* remoteGit(repo, [
+      "fetch",
+      "--no-tags",
+      "--quiet",
+      "origin",
+      ...unique.map(refspec),
+    ])
+    if (result.code === 0) {
+      for (const name of unique) heads.set(name, yield* tracking(repo, name))
+      return heads
+    }
+    if (!/couldn't find remote ref/i.test(result.stderr))
+      return yield* new GitError({
+        detail: `git fetch failed: ${result.stderr.trim().slice(-400)}`,
+      })
+    for (const name of unique) heads.set(name, yield* fetchBranch(repo, name))
+    return heads
   })
 
-/** The outcome of a merge attempt on the checked-out commit. */
+/** The outcome of a merge attempt, computed from the commits alone. */
 export type MergeResult =
   | { readonly _tag: "Merged"; readonly commit: string }
   | { readonly _tag: "Conflict"; readonly files: ReadonlyArray<string> }
 
 /**
- * Merges `commit` into the checked-out commit with a merge commit, always. A conflict aborts the
- * merge, leaves the work tree clean and names the unmerged paths. Any other failure is an error.
+ * Merges `theirs` into `ours` with a merge commit whose parents are `ours` then `theirs`, without a
+ * work tree: `git merge-tree` computes the result with the same merge algorithm as `git merge`, and
+ * `git commit-tree` records it. No file of either commit is ever written to disk. A conflict names
+ * the conflicting paths; any other failure is an error.
  */
-export const merge = (repo: GitRepo, commit: string, message: string) =>
+export const merge = (repo: GitRepo, ours: string, theirs: string, message: string) =>
   Effect.gen(function* () {
-    const result = yield* git(repo, ["merge", "--no-ff", "--no-edit", "-m", message, commit])
-    if (result.code === 0) return { _tag: "Merged", commit: yield* resolve(repo, "HEAD") } as const
-    const unmerged = yield* gitOut(repo, ["diff", "--name-only", "-z", "--diff-filter=U"])
-    yield* git(repo, ["merge", "--abort"])
-    const files = unmerged.split("\0").filter((file) => file !== "")
-    if (result.code === 1 && files.length > 0) return { _tag: "Conflict", files } as const
-    return yield* new GitError({
-      detail: `git merge failed (${result.code}): ${`${result.stderr}${result.stdout}`.trim().slice(-400)}`,
-    })
+    const result = yield* git(repo, [
+      "merge-tree",
+      "--write-tree",
+      "--name-only",
+      "--no-messages",
+      "-z",
+      ours,
+      theirs,
+    ])
+    const [tree, ...rest] = result.stdout.split("\0")
+    if (result.code === 1) {
+      const files = [...new Set(rest.filter((file) => file !== ""))]
+      if (files.length > 0) return { _tag: "Conflict", files } as const
+    }
+    if (result.code !== 0 || tree === undefined || !fullSha.test(tree))
+      return yield* new GitError({
+        detail: `git merge-tree failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+      })
+    return { _tag: "Merged", commit: yield* commitTree(repo, tree, ours, theirs, message) } as const
   })
 
-/** Merges `commit` with the `ours` strategy: a merge commit that keeps the checked-out tree. */
-export const mergeOurs = (repo: GitRepo, commit: string, message: string) =>
-  gitOut(repo, ["merge", "-s", "ours", "--no-ff", "--no-edit", "-m", message, commit]).pipe(
-    Effect.andThen(resolve(repo, "HEAD")),
+/** A merge commit of `ours` and `theirs`, in that order, that keeps `ours`' tree: `-s ours`. */
+export const mergeOurs = (repo: GitRepo, ours: string, theirs: string, message: string) =>
+  Effect.gen(function* () {
+    const tree = yield* treeOf(repo, ours)
+    return yield* commitTree(repo, tree, ours, theirs, message)
+  })
+
+const commitTree = (repo: GitRepo, tree: string, first: string, second: string, message: string) =>
+  gitOut(repo, ["commit-tree", tree, "-p", first, "-p", second, "-m", message]).pipe(
+    Effect.flatMap((sha) =>
+      fullSha.test(sha)
+        ? Effect.succeed(sha)
+        : Effect.fail(new GitError({ detail: "git commit-tree printed no commit id" })),
+    ),
   )
 
-/** The outcome of a push that was not forced. */
+/** The outcome of a push. */
 export type PushResult =
   | { readonly _tag: "Pushed" }
   | { readonly _tag: "Raced"; readonly detail: string }
@@ -228,23 +290,30 @@ export type PushResult =
   | { readonly _tag: "Refused"; readonly detail: string }
 
 /**
- * Pushes `commit` to `refs/heads/<branch>` without force. A branch that moved or appeared since the
- * fetch is `Raced`, so the caller fetches and decides again, whether the push was refused as not a
- * fast-forward or lost the server's own compare-and-swap of the ref (`cannot lock ref ... but
- * expected`, which a branch moving after the push began produces); a protected branch or a refused
- * workflow file is reported as such rather than as a crash.
+ * Pushes `commit` to `refs/heads/<branch>` only while the branch is exactly `expected`, the commit
+ * the merge was built on, and only as a fast-forward of it: the lease makes the server's update of
+ * the ref conditional on `expected`, so a branch that moved in any direction since, forward or
+ * back, is `Raced` and the caller decides again, and `commit` must descend from `expected`, so
+ * nothing is ever overwritten. A protected branch or a refused workflow file is reported as such
+ * rather than as a crash.
  */
-export const push = (repo: GitRepo, commit: string, branch: string) =>
+export const push = (repo: GitRepo, commit: string, branch: string, expected: string) =>
   Effect.gen(function* () {
+    if (!fullSha.test(expected) || !(yield* isAncestor(repo, expected, commit)))
+      return yield* new GitError({
+        detail: `${commit} is not a fast-forward of ${expected}; not pushing it to ${branch}`,
+      })
     const result = yield* remoteGit(repo, [
       "push",
       "--quiet",
+      "--porcelain",
+      `--force-with-lease=refs/heads/${branch}:${expected}`,
       "origin",
       `${commit}:refs/heads/${branch}`,
     ])
     if (result.code === 0) return { _tag: "Pushed" } as const
     // Classify on the whole output: the reason is not always in its last lines.
-    const output = result.stderr.trim()
+    const output = `${result.stderr}\n${result.stdout}`.trim()
     // One line, so no output of the remote can start a workflow command in the log.
     const detail = output.slice(-400).replace(/\s+/g, " ")
     if (

@@ -12,6 +12,6 @@
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["src", "tests"],
+  "include": ["src", "tests", "bench"],
   "exclude": ["**/node_modules"]
 }

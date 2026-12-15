@@ -12,7 +12,8 @@
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "test": "bun test --timeout 30000",
-    "typecheck": "tsrs --noEmit"
+    "typecheck": "tsrs --noEmit",
+    "bench": "bun bench/run.ts"
   },
   "dependencies": {
     "effect": "^4.0.0"

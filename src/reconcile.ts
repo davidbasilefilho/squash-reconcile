@@ -2,13 +2,13 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join } from "node:path"
 
-import { Console, Data, Effect } from "effect"
+import { Console, Data, Effect, Option } from "effect"
 
 import {
   authHeaderSecret,
   botIdentity,
-  checkout,
   fetchBranch,
+  fetchBranches,
   git,
   GitError,
   gitEnv,
@@ -74,6 +74,11 @@ export interface Context {
    * leaves it unset; tests use it to move the branch at that moment.
    */
   readonly beforePush?: Effect.Effect<void>
+  /**
+   * The branch heads this run already fetched, by name (undefined: the remote has no such branch).
+   * A head is fetched again only after a push showed it moved; see `withHeads`.
+   */
+  readonly heads?: Map<string, string | undefined>
 }
 
 const fullSha = /^[0-9a-f]{40}$/
@@ -85,12 +90,33 @@ const footer = (ctx: Context) =>
     ? `Posted by ${project}.`
     : `Posted by ${project} in [this run](${ctx.runUrl}).`
 
+/** A branch's head: the one this run fetched, or a fetch of it when there is none. */
+const headOf = (ctx: Context, name: string) =>
+  ctx.heads?.has(name) === true
+    ? Effect.succeed(ctx.heads.get(name))
+    : fetchBranch(ctx.repo, name).pipe(
+        Effect.tap((sha) => Effect.sync(() => ctx.heads?.set(name, sha))),
+      )
+
 const needBranch = (ctx: Context, name: string) =>
-  fetchBranch(ctx.repo, name).pipe(
+  headOf(ctx, name).pipe(
     Effect.flatMap((sha) =>
       sha === undefined ? fail(`The branch ${name} does not exist on origin`) : Effect.succeed(sha),
     ),
   )
+
+/**
+ * The context with every branch of `names` fetched, in one round trip for those not fetched yet.
+ * The heads stay current for the rest of the run: a push this run makes records its commit, and a
+ * push that loses a race forgets the heads it raced on, so they are fetched again.
+ */
+const withHeads = (ctx: Context, names: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const heads = ctx.heads ?? new Map<string, string | undefined>()
+    const missing = names.filter((name) => !heads.has(name))
+    for (const [name, sha] of yield* fetchBranches(ctx.repo, missing)) heads.set(name, sha)
+    return { ...ctx, heads } satisfies Context
+  })
 
 // --- branch names ---------------------------------------------------------------------------
 
@@ -167,10 +193,11 @@ const requireNeutral = (ctx: Context, head: string, target: string) =>
  * merge is built again on the new head. It is idempotent and driven by the current heads, not by
  * the event: a run that finds the release branch already in the integration branch does nothing.
  */
-export const reconcileReleaseIntoIntegration = (ctx: Context) =>
+export const reconcileReleaseIntoIntegration = (base: Context) =>
   Effect.gen(function* () {
-    const repo = ctx.repo
-    const { release, integration } = ctx.branches
+    const repo = base.repo
+    const { release, integration } = base.branches
+    const ctx = yield* withHeads(base, [release, integration])
     const head = yield* needBranch(ctx, release)
     let target = yield* needBranch(ctx, integration)
     if (yield* isAncestor(repo, head, target)) {
@@ -202,9 +229,9 @@ export const reconcileReleaseIntoIntegration = (ctx: Context) =>
           `The released ${integration} head ${released} is not part of ${integration}'s history`,
         )
 
-      yield* checkout(repo, target)
       const created = yield* mergeOurs(
         repo,
+        target,
         head,
         `chore: reconcile ${release} into ${integration} after the release squash (#${pull.number})`,
       )
@@ -212,20 +239,18 @@ export const reconcileReleaseIntoIntegration = (ctx: Context) =>
         return yield* fail(`The -s ours merge changed ${integration}'s content; not pushing it`)
       if (ctx.beforePush !== undefined) yield* ctx.beforePush
 
-      // The check that matters is against the integration branch of this instant, not the one the
-      // commit was made from; the push below is refused if it moved after it.
-      const latest = yield* needBranch(ctx, integration)
-      yield* requireNeutral(ctx, created, latest)
-      const pushed = yield* push(repo, created, integration)
+      yield* requireNeutral(ctx, created, target)
+      // The lease makes GitHub update the branch only while it is still exactly `target`, so a
+      // branch that moved in any direction since it was read is never overwritten: the push is
+      // refused and the merge is decided again on the new head.
+      const pushed = yield* push(repo, created, integration, target)
       if (pushed._tag === "Pushed") {
-        const after = yield* needBranch(ctx, integration)
-        if (!(yield* isAncestor(repo, head, after)))
+        ctx.heads.set(integration, created)
+        if (!(yield* isAncestor(repo, head, created)))
           return yield* fail(
             `Pushed ${created} but ${release} is still not an ancestor of ${integration}`,
           )
-        yield* Console.log(
-          `Pushed ${created}: ${release} is now an ancestor of ${integration} ${after}`,
-        )
+        yield* Console.log(`Pushed ${created}: ${release} is now an ancestor of ${integration}`)
         return { _tag: "Reconciled", merge: created } as const satisfies ReleaseOutcome
       }
       if (pushed._tag === "Protected")
@@ -236,6 +261,7 @@ export const reconcileReleaseIntoIntegration = (ctx: Context) =>
         return yield* fail(`Could not push to ${integration}: ${pushed.detail}`)
 
       yield* Console.log(`Attempt ${attempt}: ${integration} moved before the push; deciding again`)
+      ctx.heads.delete(integration)
       target = yield* needBranch(ctx, integration)
       if (yield* isAncestor(repo, head, target)) {
         yield* Console.log(`${release} ${head} is now an ancestor of ${integration} ${target}`)
@@ -376,7 +402,11 @@ export const conflictComment = (
   ].join("\n")
 }
 
-const updatePull = (ctx: Context, pull: Pull, mergedPulls: ReadonlyArray<Pull>) =>
+const updatePull = (
+  ctx: Context & { readonly heads: Map<string, string | undefined> },
+  pull: Pull,
+  mergedPulls: Effect.Effect<ReadonlyArray<Pull>, ApiError>,
+) =>
   Effect.gen(function* () {
     const repo = ctx.repo
     const integration = ctx.branches.integration
@@ -389,21 +419,20 @@ const updatePull = (ctx: Context, pull: Pull, mergedPulls: ReadonlyArray<Pull>) 
     })
     for (let attempt = 1; attempt <= 3; attempt++) {
       const target = yield* needBranch(ctx, integration)
-      const tip = yield* fetchBranch(repo, branch)
+      const tip = yield* headOf(ctx, branch)
       if (tip === undefined) return outcome("skipped", "its branch no longer exists")
       if (yield* isAncestor(repo, target, tip))
         return outcome("up-to-date", `already holds ${integration} ${target}`)
 
-      yield* checkout(repo, tip)
       const message = `Merge branch '${integration}' into ${branch}`
-      const attemptMerge = yield* merge(repo, target, message)
+      const attemptMerge = yield* merge(repo, tip, target, message)
       let result: "merged" | "ours"
       let commit: string
       if (attemptMerge._tag === "Merged") {
         result = "merged"
         commit = attemptMerge.commit
       } else {
-        const reason = yield* squashOnlyConflict(ctx, tip, target, mergedPulls)
+        const reason = yield* squashOnlyConflict(ctx, tip, target, yield* mergedPulls)
         if (reason !== undefined) {
           const marker = conflictMarker(tip, attemptMerge.files)
           const comments = yield* ctx.api.comments(pull.number)
@@ -421,8 +450,7 @@ const updatePull = (ctx: Context, pull: Pull, mergedPulls: ReadonlyArray<Pull>) 
             `conflicts in ${attemptMerge.files.join(", ")}; commented (${reason})`,
           )
         }
-        yield* checkout(repo, tip)
-        commit = yield* mergeOurs(repo, target, message)
+        commit = yield* mergeOurs(repo, tip, target, message)
         if ((yield* treeOf(repo, commit)) !== (yield* treeOf(repo, tip)))
           return outcome("failed", "the ours merge changed the branch's content; not pushing it")
         result = "ours"
@@ -435,12 +463,17 @@ const updatePull = (ctx: Context, pull: Pull, mergedPulls: ReadonlyArray<Pull>) 
       const changed = ineligible(ctx, fresh)
       if (changed !== undefined || fresh.head.ref !== branch)
         return outcome("skipped", `changed while it was updated: ${changed ?? "other branch"}`)
-      const pushed = yield* push(repo, commit, branch)
-      if (pushed._tag === "Pushed") return outcome(result, `pushed ${commit}`)
+      const pushed = yield* push(repo, commit, branch, tip)
+      if (pushed._tag === "Pushed") {
+        ctx.heads.set(branch, commit)
+        return outcome(result, `pushed ${commit}`)
+      }
       if (pushed._tag === "Protected")
         return outcome("skipped", `its branch is protected: ${pushed.detail}`)
       if (pushed._tag === "Refused") return outcome("failed", `push refused: ${pushed.detail}`)
       yield* Console.log(`#${pull.number}: ${branch} moved (attempt ${attempt}); deciding again`)
+      ctx.heads.delete(branch)
+      ctx.heads.delete(integration)
     }
     return outcome(
       "failed",
@@ -455,12 +488,29 @@ const updatePull = (ctx: Context, pull: Pull, mergedPulls: ReadonlyArray<Pull>) 
  * untouched and comments once. The work is driven by the current open pull requests, so reruns and
  * skipped events converge.
  */
-export const reconcileIntegrationIntoPulls = (ctx: Context) =>
+export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyArray<Pull>) =>
   Effect.gen(function* () {
-    const integration = ctx.branches.integration
+    const integration = base.branches.integration
+    const pulls = listed ?? (yield* base.api.openPulls(integration))
+    // One fetch for the integration branch and every branch that may be updated.
+    const ctx = yield* withHeads(base, [
+      integration,
+      ...pulls.filter((pull) => ineligible(base, pull) === undefined).map((pull) => pull.head.ref),
+    ])
     yield* needBranch(ctx, integration)
-    const pulls = yield* ctx.api.openPulls(integration)
-    const mergedPulls = yield* ctx.api.mergedPulls(integration)
+    // Read only when a conflict needs it, and then once.
+    let merged: ReadonlyArray<Pull> | undefined
+    const mergedPulls = Effect.suspend(() =>
+      merged !== undefined
+        ? Effect.succeed(merged)
+        : ctx.api.mergedPulls(integration).pipe(
+            Effect.tap((found) =>
+              Effect.sync(() => {
+                merged = found
+              }),
+            ),
+          ),
+    )
     const outcomes: PullOutcome[] = []
     for (const pull of pulls) {
       const reason = ineligible(ctx, pull)
@@ -515,8 +565,18 @@ export const reconcileIntegration = (ctx: Context) =>
         Effect.as(undefined),
         Effect.catch((error: Failure) => Effect.succeed(error.message)),
       )
-    const releaseFailure = yield* settle(reconcileReleaseIntoIntegration(ctx))
-    const pullsFailure = yield* settle(reconcileIntegrationIntoPulls(ctx))
+    // The open pull requests are listed first, so one fetch brings every branch both steps read.
+    // When listing or fetching fails here, each step reads for itself and reports the failure.
+    const listed = Option.getOrUndefined(yield* ctx.api.openPulls(integration).pipe(Effect.option))
+    const shared = yield* withHeads(ctx, [
+      release,
+      integration,
+      ...(listed ?? [])
+        .filter((pull) => ineligible(ctx, pull) === undefined)
+        .map((pull) => pull.head.ref),
+    ]).pipe(Effect.orElseSucceed(() => ctx))
+    const releaseFailure = yield* settle(reconcileReleaseIntoIntegration(shared))
+    const pullsFailure = yield* settle(reconcileIntegrationIntoPulls(shared, listed))
     const failures = [
       ...(releaseFailure === undefined
         ? []
@@ -665,6 +725,12 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       return yield* usage("GITHUB_REPOSITORY is not owner/name")
     if (env["GITHUB_SERVER_URL"] !== undefined && env["GITHUB_SERVER_URL"] !== "https://github.com")
       return yield* usage("Only github.com is supported")
+    // GitHub sets it on every run; the reconcile writes with a bypass key, so only for a branch
+    // that a ruleset or branch protection guards.
+    if (env["GITHUB_REF_PROTECTED"] === "false")
+      return yield* usage(
+        `${ref.slice("refs/heads/".length)} is not a protected branch; protect both branches before running the reconcile (${setupDocs})`,
+      )
     // GitHub sets RUNNER_TEMP to a folder of the job; a person running the script by hand gets the
     // system's temporary folder.
     const tempRoot = env["RUNNER_TEMP"] || tmpdir()
@@ -685,6 +751,15 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
   })
 
 /**
+ * The Git environments of a run: `env` for local commands, with no credential, and `auth` for fetch
+ * and push, with the token as the header scoped to github.com.
+ */
+export const gitAccess = (token: string): Omit<GitRepo, "dir"> => ({
+  env: gitEnv(botIdentity),
+  auth: gitEnv(botIdentity, token),
+})
+
+/**
  * Runs the reconciliation the environment asks for (see `readInputs`) in a new clone of
  * `https://github.com/<repository>`, and reports a failure as a workflow error with exit code 1.
  */
@@ -702,7 +777,7 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
         skip: inputs.skip,
         ...(inputs.runUrl === undefined ? {} : { runUrl: inputs.runUrl }),
       },
-      { env: gitEnv(botIdentity), auth: gitEnv(botIdentity, inputs.token) },
+      gitAccess(inputs.token),
       inputs.tempRoot,
       `https://github.com/${inputs.repository}.git`,
     )

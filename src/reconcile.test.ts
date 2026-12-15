@@ -11,6 +11,7 @@ import { type GitHubApi, type Pull } from "./github.ts"
 import {
   conflictComment,
   type Context,
+  gitAccess,
   main,
   readInputs,
   reconcileIntegration,
@@ -330,16 +331,14 @@ describe("main into dev", () => {
     expect(await remoteSha(box, "dev")).toBe(dev)
   })
 
-  test("refuses to push when Git's merge of the reconcile commit and dev would change dev's tree", async () => {
+  test("never overwrites a dev rewritten after the merge was made, and refuses when the new dev lacks the release", async () => {
     const box = await sandbox()
     const { squash, released, dev } = await releasedHistory(box)
     await publish(box)
     const { api, state } = fakeGitHub(box)
     state.commitPulls.set(squash, [releasePull(squash, released)])
     let rewritten = ""
-    // dev is replaced by a history the commit does not hold, after the commit was made: it is
-    // content-free against the dev it was made from, but merging it into this dev would mix both
-    // histories' content.
+    // dev is replaced by a history the commit does not hold, after the commit was made.
     const beforePush = Effect.promise(async () => {
       await g(box.seed, "checkout", "-q", "-B", "dev", `${dev}~3`)
       rewritten = await commit(box.seed, { "e.txt": "e\n" }, "feat: elsewhere")
@@ -350,10 +349,40 @@ describe("main into dev", () => {
       reconcileReleaseIntoIntegration(contextFor(box, api, { beforePush })),
     )
 
-    expect(message).toContain("would change its content")
+    expect(message).toContain("not part of dev's history")
     expect(rewritten).not.toBe("")
     expect(await remoteSha(box, "dev")).toBe(rewritten)
     expect(await remoteIsAncestor(box, squash, "dev")).toBe(false)
+  })
+
+  test("a dev moved back after the merge was made is not overwritten: the merge is built again on it", async () => {
+    const box = await sandbox()
+    const { squash, released, dev } = await releasedHistory(box)
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.commitPulls.set(squash, [releasePull(squash, released)])
+    let calls = 0
+    // dev goes back to the released head, an ancestor of the commit, so a plain push would be a
+    // fast-forward that brings dev's dropped commit back.
+    const beforePush = Effect.promise(async () => {
+      if (++calls !== 1) return
+      await g(box.seed, "push", "-q", "-f", "origin", `${released}:refs/heads/dev`)
+    })
+
+    const outcome = await succeeds(
+      reconcileReleaseIntoIntegration(contextFor(box, api, { beforePush })),
+    )
+
+    expect(outcome._tag).toBe("Reconciled")
+    expect(calls).toBe(2)
+    const after = await remoteSha(box, "dev")
+    expect((await g(box.remote, "rev-list", "--parents", "-n", "1", after)).split(" ")).toEqual([
+      after,
+      released,
+      squash,
+    ])
+    expect(await remoteIsAncestor(box, dev, "dev")).toBe(false)
+    expect(await remoteTree(box, "dev")).toBe(await g(box.seed, "rev-parse", `${released}^{tree}`))
   })
 
   test("builds the merge again on a dev that moved before the push, and keeps the commit that landed", async () => {
@@ -680,6 +709,29 @@ describe("dev into open pull requests", () => {
     expect(await remoteSha(box, "stacked")).toBe(tip)
   })
 
+  test("never brings back a commit the author removed from the branch while the merge was prepared", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
+    const tip = await prBranch(box, "feature-b", base, { "b.txt": "b changed\n" })
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.pulls = [pullOf({ number: 3, head: "feature-b", headSha: tip })]
+    state.onPull = async (read) => {
+      // The author drops their commit: the branch goes back to the base, an ancestor of the merge.
+      if (read === 1)
+        await g(box.seed, "push", "-q", "-f", "origin", `${base}:refs/heads/feature-b`)
+      return undefined
+    }
+
+    const outcomes = await succeeds(reconcileIntegrationIntoPulls(contextFor(box, api)))
+
+    expect(outcomes.map((entry) => entry.result)).toEqual(["merged"])
+    expect(await remoteIsAncestor(box, tip, "feature-b")).toBe(false)
+    expect(await g(box.remote, "show", "feature-b:b.txt")).toBe("b")
+    expect(await g(box.remote, "show", "feature-b:a.txt")).toBe("1\n2 dev\n3")
+  })
+
   test("decides again when the branch moves between the fetch and the push", async () => {
     const box = await sandbox()
     const base = await devHistory(box)
@@ -890,7 +942,7 @@ describe("where the merges run", () => {
     return reconcileIn(mode, ctx, { env }, temp, box.remote)
   }
 
-  test("a pull request branch is merged in a new clone under the temporary folder, which is removed afterwards", async () => {
+  test("a pull request branch is merged in a new clone under the temporary folder, with no file written, and the clone is removed", async () => {
     const box = await sandbox()
     const base = await devHistory(box)
     await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
@@ -920,8 +972,8 @@ describe("where the merges run", () => {
     expect(await g(box.remote, "show", "feature-b:bunfig.toml")).toBe('preload = ["./poison.ts"]')
     expect(seenDuring).toHaveLength(1)
     expect(seenDuring[0]).toStartWith("squash-reconcile-")
-    expect(cloneFiles).toContain("bunfig.toml")
-    // The branch's files were only ever in that clone, which is gone.
+    // The merge is computed from the objects alone: no file of the branch is ever written.
+    expect(cloneFiles).toEqual([".git"])
     expect(await readdir(temp)).toEqual([])
   })
 
@@ -1009,6 +1061,63 @@ describe("where the merges run", () => {
 
     expect(message).toContain("exactly one pull request from next")
     expect(await remoteSha(box, "next")).toBe(dev)
+  })
+})
+
+describe("other branch names", () => {
+  test("updates the pull requests into the named integration branch, names it everywhere, and skips the rest", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    const { head, squash } = await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
+    const clean = await prBranch(box, "feature-b", base, { "b.txt": "b changed\n" })
+    const conflicting = await prBranch(box, "feature-a", base, { "a.txt": "1\n2 branch\n3\n" })
+    const old = await prBranch(box, "feature-c", base, { "c.txt": "c\n" })
+    await g(box.seed, "branch", "-m", "dev", "next")
+    await g(box.seed, "branch", "-m", "main", "stable")
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    const listed: string[] = []
+    const tracked: GitHubApi = {
+      ...api,
+      openPulls: (target) => {
+        listed.push(target)
+        return api.openPulls(target)
+      },
+    }
+    state.pulls = [
+      pullOf({ number: 1, head: "feature-b", headSha: clean, base: "next" }),
+      pullOf({ number: 2, head: "feature-a", headSha: conflicting, base: "next" }),
+      pullOf({ number: 3, head: "feature-c", headSha: old, base: "dev" }),
+    ]
+    state.merged = [
+      pullOf({
+        number: 7,
+        head: "squashed",
+        headSha: head,
+        state: "closed",
+        mergeSha: squash,
+        base: "next",
+      }),
+    ]
+
+    const outcomes = await succeeds(
+      reconcileIntegrationIntoPulls(
+        contextFor(box, tracked, { branches: { release: "stable", integration: "next" } }),
+      ),
+    )
+
+    expect(listed).toEqual(["next"])
+    expect(outcomes.map((entry) => entry.result)).toEqual(["merged", "conflict", "skipped"])
+    expect(outcomes[2]?.detail).toContain("not an open pull request into next")
+    const updated = await remoteSha(box, "feature-b")
+    expect(await g(box.remote, "log", "-1", "--format=%s", updated)).toBe(
+      "Merge branch 'next' into feature-b",
+    )
+    expect(await g(box.remote, "rev-parse", `${updated}^2`)).toBe(await remoteSha(box, "next"))
+    const comment = state.comments.get(2)?.[0] ?? ""
+    expect(comment).toContain("`next`")
+    expect(comment).not.toContain("`dev`")
+    expect(await remoteSha(box, "feature-c")).toBe(old)
   })
 })
 
@@ -1151,6 +1260,22 @@ describe("the entry point", () => {
     const result = await run({ ...valid, RUNNER_TEMP: "relative/folder" })
     expect(result.exitCode).toBe(1)
     expect(result.text).toContain("RUNNER_TEMP is not an absolute path")
+  })
+
+  test("rejects a branch GitHub reports as unprotected, and accepts one it reports as protected", async () => {
+    const open = await run({ ...valid, GITHUB_REF_PROTECTED: "false" })
+    expect(open.exitCode).toBe(1)
+    expect(open.text).toContain("dev is not a protected branch")
+    const inputs = await Effect.runPromise(readInputs({ ...valid, GITHUB_REF_PROTECTED: "true" }))
+    expect(inputs.mode).toBe("integration")
+  })
+
+  test("only fetch and push carry the credential; local Git commands get none", () => {
+    const access = gitAccess("t".repeat(40))
+    const header = authHeaderSecret("t".repeat(40))
+    expect(JSON.stringify(access.env)).not.toContain(header)
+    expect(JSON.stringify(access.env)).not.toContain("extraheader")
+    expect(JSON.stringify(access.auth)).toContain(header)
   })
 
   test("rejects a server other than github.com", async () => {
