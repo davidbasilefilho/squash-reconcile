@@ -1,0 +1,50 @@
+name: Squash reconcile
+description: Keeps a squash-only release branch, its integration branch and their open pull requests free of the conflicts squash merges cause.
+author: David Basile Filho
+branding:
+  icon: git-merge
+  color: green
+
+inputs:
+  token:
+    description: >-
+      An installation token of a GitHub App that may bypass the integration branch's ruleset, with
+      Contents, Pull requests and Workflows write. The workflow's own GITHUB_TOKEN does not work: a
+      push made with it starts no workflow and cannot bypass a ruleset.
+    required: true
+  release-branch:
+    description: The branch that receives release pull requests from the integration branch, by squash.
+    default: main
+  integration-branch:
+    description: The branch that receives the other pull requests, by squash.
+    default: dev
+  skip-branches:
+    description: >-
+      Pull request branches never to update, one glob per line (for example `state/**`). Pull
+      requests from forks and the two long-lived branches are always skipped.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # Installs Bun on the runner's PATH. A Bun that already matches the range is reused.
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: "^1.3.0"
+    # The action's own dependencies, from its own lockfile, without install scripts. Everything runs
+    # in the action's folder, never in the workspace, so no file of the repository being reconciled
+    # (a bunfig.toml, an .env, a node_modules) can configure the program that holds the token.
+    - name: Install the action's dependencies
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: bun install --frozen-lockfile --production --ignore-scripts
+    - name: Reconcile
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        RECONCILE_TOKEN: ${{ inputs.token }}
+        RECONCILE_RELEASE_BRANCH: ${{ inputs.release-branch }}
+        RECONCILE_INTEGRATION_BRANCH: ${{ inputs.integration-branch }}
+        RECONCILE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
+      run: bun --no-env-file src/main.ts
