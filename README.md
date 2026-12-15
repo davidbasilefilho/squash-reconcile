@@ -54,15 +54,16 @@ jobs:
           integration-branch: dev
 ```
 
-Pin the action to a full commit SHA, as for any action that receives a token. The inputs are listed in [docs/setup.md](docs/setup.md#inputs).
+Pin the action to a full commit SHA, as for any action that receives a token. The inputs are listed in [docs/setup.md](docs/setup.md#inputs). In an organization, one App owned by the organization can serve many repositories and the bypass can live in an organization ruleset, but the key stays in each repository's `reconcile` environment, because an organization secret cannot be limited to branches: [docs/setup.md](docs/setup.md#in-an-organization) has the details.
 
 ## Why Squash Reconcile?
 
 - **Squash only, with no conflicts left behind.** Each branch keeps one commit per pull request, and neither the release pull request nor the open pull requests drift into conflicts that are not real.
-- **It never changes content.** The merge it pushes to the integration branch must have exactly that branch's tree, checked against Git's own merge right before the push, so nothing can be reverted or added however the branches moved. Nothing is ever force-pushed.
+- **It never changes content.** The merge it pushes to the integration branch must have exactly that branch's tree, checked against Git's own merge right before the push, so nothing can be reverted or added. Every push is a fast-forward made only while the branch is still the commit the merge was built on, so a commit pushed or removed meanwhile is never lost or brought back.
 - **It refuses rather than guesses.** A release branch that holds content the integration branch never had, a head that is not the merge of exactly one release pull request, or a conflict the squash did not cause stops the run, or gets one comment, for a person to decide.
 - **Reruns are safe.** It reads the current branch heads and pull requests, not the event, so a rerun, a skipped run or two quick merges end in the same state.
-- **Your repository's files never run with the key.** The action clones into a temporary folder and runs its own pinned code, so no file on a branch can change the program that holds the token. [How it works](docs/how-it-works.md) has the details and the guards.
+- **Your repository's files never run with the key.** The action runs its own pinned code, clones into a temporary folder and computes merges from Git's objects without writing any branch's files, so no file on a branch can change the program that holds the token.
+- **Few round trips.** One fetch brings every branch a run needs, so a push to `dev` with five open pull requests costs six round trips to GitHub. [How it works](docs/how-it-works.md) has the details and the guards.
 - **Any branch names.** `main` and `dev` are only the defaults, and branches you never want touched can be skipped with globs.
 
 ## Development
