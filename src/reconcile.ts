@@ -69,9 +69,9 @@ export interface Context {
   readonly skip: ReadonlyArray<string>
   readonly runUrl?: string
   /**
-   * Runs once per push attempt, after the reconcile commit exists and before the last look at the
-   * integration branch and the push, which is where a real race with another push lands. A run
-   * leaves it unset; tests use it to move the branch at that moment.
+   * Runs once per push attempt, after the reconcile commit exists and before the push, which is
+   * where a real race with another push lands. A run leaves it unset; tests use it to move the
+   * branch at that moment.
    */
   readonly beforePush?: Effect.Effect<void>
   /**
@@ -168,30 +168,15 @@ const releasePull = (ctx: Context, head: string) =>
   })
 
 /**
- * Fails unless merging `head` into the integration branch is a no-op: Git's own merge of the two
- * must be clean and have exactly the integration branch's tree. This is the invariant the reconcile
- * exists to keep, and it holds for any history, so the commit pushed cannot revert or add content
- * however it was made.
- */
-const requireNeutral = (ctx: Context, head: string, target: string) =>
-  Effect.gen(function* () {
-    const tree = yield* treeOf(ctx.repo, target)
-    const merged = yield* git(ctx.repo, ["merge-tree", "--write-tree", target, head])
-    if (merged.code !== 0 || merged.stdout.split("\n")[0] !== tree)
-      return yield* fail(
-        `Merging the reconcile commit ${head} into ${ctx.branches.integration} ${target} would change its content; not pushing it`,
-      )
-  })
-
-/**
  * After a squash into the release branch, makes the release branch an ancestor of the integration
  * branch without changing the integration branch, and opens no pull request. It verifies that the
  * release branch's tree is the tree of the released integration head, merges the release branch
- * into the current integration branch with `-s ours`, checks that Git's merge of that commit and
- * the latest integration branch has exactly the integration branch's tree, and pushes it as a plain
- * fast-forward, never forced. If the integration branch moved first, the push is refused and the
- * merge is built again on the new head. It is idempotent and driven by the current heads, not by
- * the event: a run that finds the release branch already in the integration branch does nothing.
+ * into the current integration branch with `-s ours`, checks that the merge keeps exactly the
+ * integration branch's tree, and pushes it as a fast-forward leased on the head it was built on, so
+ * it lands only while the integration branch is still that head. If the integration branch moved
+ * first, in either direction, the push is refused and the merge is built again on the new head. It
+ * is idempotent and driven by the current heads, not by the event: a run that finds the release
+ * branch already in the integration branch does nothing.
  */
 export const reconcileReleaseIntoIntegration = (base: Context) =>
   Effect.gen(function* () {
@@ -239,7 +224,6 @@ export const reconcileReleaseIntoIntegration = (base: Context) =>
         return yield* fail(`The -s ours merge changed ${integration}'s content; not pushing it`)
       if (ctx.beforePush !== undefined) yield* ctx.beforePush
 
-      yield* requireNeutral(ctx, created, target)
       // The lease makes GitHub update the branch only while it is still exactly `target`, so a
       // branch that moved in any direction since it was read is never overwritten: the push is
       // refused and the merge is decided again on the new head.

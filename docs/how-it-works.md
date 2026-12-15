@@ -32,10 +32,10 @@ A pull request that cannot be updated for another reason is reported in the log 
 ## What runs with the token
 
 - The action runs its own code from the commit the workflow pins, in its own folder, with its own locked dependencies installed without scripts. It never runs from the workspace, so a `bunfig.toml`, `.env` or `node_modules` of the repository cannot configure it.
-- It merges in a fresh, empty clone under the runner's temporary folder, removed afterwards, and computes every merge from Git's objects alone (`git merge-tree` and `git commit-tree`, the same merge algorithm as `git merge`), so no file of any branch is ever written to disk.
+- It merges in a fresh, empty clone under the runner's temporary folder, removed afterwards, and computes every merge from Git's objects alone (`git merge-tree` and `git commit-tree`, the same merge algorithm as `git merge`), so nothing is checked out and the clone's work tree stays empty; only Git's own object database is written.
 - Git authenticates with an HTTP header scoped to `github.com` that only the fetch and push commands receive. Local commands (merge-tree, commit-tree, rev-parse) run without the credential, with hooks, user and system configuration and signing turned off, and the raw token is in the environment of no Git command. The token and its header are masked in the log.
 - Everything read from GitHub is decoded with a schema that checks every field it uses, and branch names from pull requests and inputs are checked before they reach Git.
-- It runs only for a branch GitHub reports as protected (`GITHUB_REF_PROTECTED`).
+- It refuses to run for a branch GitHub reports as unprotected (`GITHUB_REF_PROTECTED` set to `false`).
 
 ## How much a run costs
 
@@ -43,5 +43,5 @@ A run makes as few round trips to GitHub as it can. It fetches every branch it n
 
 | Scenario                                                      | Fetches and pushes | Git commands | API calls |
 | ------------------------------------------------------------- | ------------------ | ------------ | --------- |
-| Reconcile after a release                                     | 2                  | 18           | 1         |
+| Reconcile after a release                                     | 2                  | 16           | 1         |
 | Push to `dev` with five open pull requests that merge cleanly | 6                  | 36           | 6         |

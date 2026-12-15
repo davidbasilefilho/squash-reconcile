@@ -63,7 +63,7 @@ Pin the action to a full commit SHA, as for any action that receives a token. Th
 - **It refuses rather than guesses.** A release branch that holds content the integration branch never had, a head that is not the merge of exactly one release pull request, or a conflict the squash did not cause stops the run, or gets one comment, for a person to decide.
 - **Reruns are safe.** It reads the current branch heads and pull requests, not the event, so a rerun, a skipped run or two quick merges end in the same state.
 - **Your repository's files never run with the key.** The action runs its own pinned code, clones into a temporary folder and computes merges from Git's objects without writing any branch's files, so no file on a branch can change the program that holds the token.
-- **Few round trips.** One fetch brings every branch a run needs, so a push to `dev` with five open pull requests costs six round trips to GitHub. [How it works](docs/how-it-works.md) has the details and the guards.
+- **Few round trips.** One fetch brings every branch a run needs, so a push to `dev` with five open pull requests costs six fetches and pushes and six API calls. [How it works](docs/how-it-works.md) has the details and the guards.
 - **Any branch names.** `main` and `dev` are only the defaults, and branches you never want touched can be skipped with globs.
 
 ## Development

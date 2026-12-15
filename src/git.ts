@@ -240,8 +240,8 @@ export type MergeResult =
 /**
  * Merges `theirs` into `ours` with a merge commit whose parents are `ours` then `theirs`, without a
  * work tree: `git merge-tree` computes the result with the same merge algorithm as `git merge`, and
- * `git commit-tree` records it. No file of either commit is ever written to disk. A conflict names
- * the conflicting paths; any other failure is an error.
+ * `git commit-tree` records it. Nothing is checked out: the clone's work tree stays empty. A
+ * conflict names the conflicting paths; any other failure is an error.
  */
 export const merge = (repo: GitRepo, ours: string, theirs: string, message: string) =>
   Effect.gen(function* () {

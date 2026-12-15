@@ -6,7 +6,16 @@ import { join } from "node:path"
 import { $ } from "bun"
 import { Effect } from "effect"
 
-import { authHeaderSecret, fetchBranch, git, gitEnv } from "./git.ts"
+import {
+  authHeaderSecret,
+  fetchBranch,
+  fetchBranches,
+  git,
+  gitEnv,
+  merge,
+  mergeOurs,
+  push,
+} from "./git.ts"
 import { type GitHubApi, type Pull } from "./github.ts"
 import {
   conflictComment,
@@ -942,7 +951,7 @@ describe("where the merges run", () => {
     return reconcileIn(mode, ctx, { env }, temp, box.remote)
   }
 
-  test("a pull request branch is merged in a new clone under the temporary folder, with no file written, and the clone is removed", async () => {
+  test("a pull request branch is merged in a new clone under the temporary folder, with nothing checked out, and the clone is removed", async () => {
     const box = await sandbox()
     const base = await devHistory(box)
     await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
@@ -972,7 +981,7 @@ describe("where the merges run", () => {
     expect(await g(box.remote, "show", "feature-b:bunfig.toml")).toBe('preload = ["./poison.ts"]')
     expect(seenDuring).toHaveLength(1)
     expect(seenDuring[0]).toStartWith("squash-reconcile-")
-    // The merge is computed from the objects alone: no file of the branch is ever written.
+    // The merge is computed from the objects alone: nothing of the branch is checked out.
     expect(cloneFiles).toEqual([".git"])
     expect(await readdir(temp)).toEqual([])
   })
@@ -1282,6 +1291,115 @@ describe("the entry point", () => {
     const result = await run({ ...valid, GITHUB_SERVER_URL: "https://evil.example" })
     expect(result.exitCode).toBe(1)
     expect(result.text).toContain("Only github.com")
+  })
+})
+
+describe("the push and merge guards", () => {
+  test("never pushes a commit that is not a fast-forward of the expected head, even while the lease would hold", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    const unrelated = await prBranch(box, "elsewhere", base, { "x.txt": "x\n" })
+    await commit(box.seed, { "d.txt": "d\n" }, "feat: dev moves on")
+    await publish(box)
+    const devHead = await remoteSha(box, "dev")
+    const repo = { dir: box.runner, env }
+    await succeeds(fetchBranches(repo, ["dev", "elsewhere"]))
+
+    const message = await failsWith(push(repo, unrelated, "dev", devHead))
+
+    expect(message).toContain("not a fast-forward")
+    expect(await remoteSha(box, "dev")).toBe(devHead)
+  })
+
+  test("leases on the head the commit was built on, not on whatever the clone fetched last", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    await publish(box)
+    const repo = { dir: box.runner, env }
+    const built = await succeeds(mergeOurs(repo, base, base, "chore: built on the old head"))
+    // Dev moves after the commit was built, and the clone has seen the new head.
+    await g(box.seed, "checkout", "-q", "dev")
+    const moved = await commit(box.seed, { "d.txt": "d\n" }, "feat: dev moves on")
+    await g(box.seed, "push", "-q", "origin", "dev")
+    await succeeds(fetchBranches(repo, ["dev"]))
+
+    const pushed = await succeeds(push(repo, built, "dev", base))
+
+    expect(pushed._tag).toBe("Raced")
+    expect(await remoteSha(box, "dev")).toBe(moved)
+  })
+
+  test("a merge-tree failure that names no file is an error, never a conflict", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    await publish(box)
+
+    const message = await failsWith(
+      merge({ dir: box.runner, env }, base, "0".repeat(39) + "1", "chore: missing commit"),
+    )
+
+    expect(message).toContain("git merge-tree failed (1)")
+  })
+
+  test("a pull request whose branch is gone is skipped, and the others are still merged in the same run", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
+    const tip = await prBranch(box, "feature-b", base, { "b.txt": "b changed\n" })
+    const goneTip = await prBranch(box, "feature-gone", base, { "g.txt": "g\n" })
+    await publish(box)
+    await g(box.remote, "update-ref", "-d", "refs/heads/feature-gone")
+    const { api, state } = fakeGitHub(box)
+    state.pulls = [
+      pullOf({ number: 3, head: "feature-gone", headSha: goneTip }),
+      pullOf({ number: 4, head: "feature-b", headSha: tip }),
+    ]
+
+    const outcomes = await succeeds(reconcileIntegrationIntoPulls(contextFor(box, api)))
+
+    expect(outcomes.map((entry) => [entry.branch, entry.result])).toEqual([
+      ["feature-gone", "skipped"],
+      ["feature-b", "merged"],
+    ])
+    expect(await remoteHas(box, "feature-gone")).toBe(false)
+    expect(await remoteIsAncestor(box, await remoteSha(box, "dev"), "feature-b")).toBe(true)
+  })
+
+  test("a push to dev with no main still updates the pull requests, and fails naming main", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
+    const tip = await prBranch(box, "feature-b", base, { "b.txt": "b changed\n" })
+    await publish(box)
+    await g(box.remote, "symbolic-ref", "HEAD", "refs/heads/dev")
+    await g(box.remote, "update-ref", "-d", "refs/heads/main")
+    const { api, state } = fakeGitHub(box)
+    state.pulls = [pullOf({ number: 4, head: "feature-b", headSha: tip })]
+
+    const message = await failsWith(reconcileIntegration(contextFor(box, api)))
+
+    expect(message).toContain("main")
+    expect(await remoteIsAncestor(box, await remoteSha(box, "dev"), "feature-b")).toBe(true)
+  })
+
+  test("a pull request branch that is not a plain branch name is skipped before any Git command sees it", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.pulls = [pullOf({ number: 5, head: "--upload-pack=touch pwned", headSha: base })]
+    const trace = join(box.root, "trace.log")
+    const traced = { ...env, GIT_TRACE: trace }
+
+    const ctx = contextFor(box, api, { repo: { dir: box.runner, env: traced } })
+    await succeeds(reconcileIntegration(ctx))
+    const outcomes = await succeeds(reconcileIntegrationIntoPulls(ctx))
+
+    expect(outcomes.map((entry) => [entry.result, entry.detail])).toEqual([
+      ["skipped", "its branch name is not a plain branch name"],
+    ])
+    expect(await Bun.file(trace).text()).not.toContain("upload-pack=touch")
   })
 })
 
