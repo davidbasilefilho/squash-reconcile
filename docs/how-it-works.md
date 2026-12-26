@@ -45,13 +45,13 @@ After a release, `main` goes back into `next`, the branch the release came from,
 - **The squash of `dev` into `next`** brings nothing: `dev` already has it, and its files stay.
 - **A commit that no pull request made** stops the run, because nobody reviewed it.
 
-If you set `after-merge`, that command then runs on the result, in a folder of its own. What it changes becomes part of the merge, except inside a submodule, and if it fails nothing is pushed.
+If `dev` has the script `.github/squash-reconcile/after-merge.sh`, the action then runs it on the result, in a folder of its own. What it changes becomes part of the merge, except inside a submodule, and if it fails nothing is pushed.
 
 ## What keeps it safe
 
 - **It never forces a push over someone's work.** Every push only adds commits, and GitHub accepts it only while the branch is still the commit the merge was made on (`--force-with-lease` with that exact commit). A commit pushed or removed meanwhile is neither lost nor brought back.
-- **It runs only its own code**, and the `after-merge` command if you set one. The program and its dependencies come from the commit your workflow names, and install without scripts. It works in its own folder, so a `bunfig.toml`, `.env` or `node_modules` of your repository cannot change it.
-- **It never opens your files.** Merges are computed from Git's own data (`git merge-tree` and `git commit-tree`) in an empty clone, which is deleted afterwards. Only for the `after-merge` command are they written to a folder, a separate repository that does not know the clone.
+- **It runs only its own code**, and the `after-merge.sh` of your repository if there is one. The program and its dependencies come from the commit your workflow names, and install without scripts. It works in its own folder, so a `bunfig.toml`, `.env` or `node_modules` of your repository cannot change it.
+- **It never opens your files.** Merges are computed from Git's own data (`git merge-tree` and `git commit-tree`) in an empty clone, which is deleted afterwards. Only for `after-merge.sh` are they written to a folder, a separate repository that does not know the clone.
 - **The token goes only where it is needed.** Only `git fetch` and `git push` receive it, for `github.com` alone, and it is hidden in the log. Hooks and the machine's own Git settings are off.
 - **It checks what it reads.** Answers from GitHub, branch names and inputs are validated before they are used.
 - **It refuses unprotected branches.** If GitHub says the branch that was pushed is not protected, the run stops.

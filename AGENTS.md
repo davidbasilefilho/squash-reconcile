@@ -16,7 +16,7 @@ The action holds a key that can push to a protected branch, so its safety rests 
 - A push only adds commits, and only while the branch is still the commit the merge was made on (the lease).
 - Merges run without a work tree, in a new clone outside the action's folder.
 - Branch names are checked before they reach Git.
-- Only fetch and push receive the token. The after-merge command gets neither the token nor a link to the clone.
+- Only fetch and push receive the token. The after-merge script of a repository gets neither the token nor a link to the clone.
 
 ## Code
 

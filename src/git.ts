@@ -435,6 +435,15 @@ export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, mes
     }
   })
 
+/** The text of a file as `commit` has it, or undefined when `commit` has no such file. */
+export const textOf = (repo: GitRepo, commit: string, path: string) =>
+  Effect.gen(function* () {
+    const listed = yield* gitOut(repo, ["ls-tree", "--name-only", commit, "--", path])
+    return listed === ""
+      ? undefined
+      : yield* gitOut(repo, ["cat-file", "blob", `${commit}:${path}`])
+  })
+
 /**
  * Checks `commit` out in `dir`, an empty folder, as a repository of its own that also holds
  * `other`. It does not know the clone, so a program that runs there cannot reach the clone's

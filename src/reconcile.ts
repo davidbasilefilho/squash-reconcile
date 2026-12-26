@@ -24,6 +24,7 @@ import {
   parentsOf,
   push,
   treeOf,
+  textOf,
 } from "./git.ts"
 import { type ApiError, type GitHubApi, makeGitHub, type Pull } from "./github.ts"
 
@@ -74,12 +75,6 @@ export interface Context {
   readonly branches: Branches
   /** Glob patterns of pull request branches that are never updated, matched with `Bun.Glob`. */
   readonly skip: ReadonlyArray<string>
-  /**
-   * The command that finishes a merge of the stabilization branch into the integration branch: it
-   * runs in the merged files, what it changes becomes part of the merge, and its failure keeps the
-   * merge from being pushed.
-   */
-  readonly afterMerge?: string
   readonly runUrl?: string
   /**
    * Runs once per push attempt, after the reconcile commit exists and before the push, which is
@@ -362,21 +357,28 @@ const bringCommit = (
   })
 
 /**
- * What the after-merge command never gets: the action's own inputs, and the files through which a
+ * The Bash script with which a repository finishes a merge of the stabilization branch into the
+ * integration branch, for example to build generated files again. What it changes becomes part of
+ * the merge, and its failure keeps the merge from being pushed.
+ */
+const afterMergeScript = ".github/squash-reconcile/after-merge.sh"
+
+/**
+ * What the after-merge script never gets: the action's own inputs, and the files through which a
  * step changes the environment of the steps after it.
  */
 const withheld = /^(RECONCILE_.*|GITHUB_(ENV|PATH|OUTPUT|STATE))$/
 
 /**
- * Runs the after-merge command on the files of `merged` and returns the merge with what the command
- * changed. The command runs in a folder of its own, without the token or the Git credential, and
+ * Runs the after-merge `script` on the files of `merged` and returns the merge with what the script
+ * changed. The script runs in a folder of its own, without the token or the Git credential, and
  * finds the integration branch's commit in `RECONCILE_INTEGRATION_COMMIT`.
  */
-const finishMerge = (ctx: Context, command: string, merged: string, target: string) =>
+const finishMerge = (ctx: Context, script: string, merged: string, target: string) =>
   Effect.acquireUseRelease(
     Effect.tryPromise({
       try: () => mkdtemp(join(dirname(ctx.repo.dir), "squash-reconcile-files-")),
-      catch: () => new GitError({ detail: "Cannot create a folder for the after-merge command" }),
+      catch: () => new GitError({ detail: "Cannot create a folder for the after-merge script" }),
     }),
     (dir) =>
       Effect.gen(function* () {
@@ -386,17 +388,17 @@ const finishMerge = (ctx: Context, command: string, merged: string, target: stri
         )
         const result = yield* Effect.tryPromise({
           try: () =>
-            $`bash -eo pipefail -c ${command}`
+            $`bash -eo pipefail -c ${script}`
               .cwd(dir)
               .env({ ...env, RECONCILE_INTEGRATION_COMMIT: target })
               .quiet()
               .nothrow(),
-          catch: () => new ReconcileError({ detail: "Cannot run the after-merge command" }),
+          catch: () => new ReconcileError({ detail: "Cannot run the after-merge script" }),
         })
         if (result.exitCode !== 0) {
           const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim()
           return yield* fail(
-            `the after-merge command failed (${result.exitCode}) on the merged files, so nothing was pushed: ${output.slice(-600)}`,
+            `${afterMergeScript} failed (${result.exitCode}) on the merged files, so nothing was pushed: ${output.slice(-600)}`,
           )
         }
         return yield* commitFilesOf(ctx.repo, dir, merged)
@@ -439,8 +441,9 @@ const keptComment = (ctx: Context, change: KeptConflict) => {
  * Brings what the stabilization branch gained into the integration branch, one pull request at a
  * time, so the version in development has every fix of the one being closed. Where both changed the
  * same lines the integration branch stays, and the pull request gets a comment that names the
- * files. The after-merge command then finishes the files. The push has the same lease as every
- * other, and an integration branch that moved is decided again.
+ * files. The repository's after-merge script then finishes the files, as the integration branch has
+ * that script. The push has the same lease as every other, and an integration branch that moved is
+ * decided again.
  */
 export const reconcileStabilizationIntoIntegration = (base: Context) =>
   Effect.gen(function* () {
@@ -476,8 +479,8 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       if (brought.length === 0 && (yield* treeOf(repo, tip)) !== (yield* treeOf(repo, target)))
         return yield* fail(`The history of ${stabilization} changed ${integration}'s files`)
 
-      if (brought.length > 0 && ctx.afterMerge !== undefined)
-        tip = yield* finishMerge(ctx, ctx.afterMerge, tip, target)
+      const script = brought.length > 0 ? yield* textOf(repo, target, afterMergeScript) : undefined
+      if (script !== undefined) tip = yield* finishMerge(ctx, script, tip, target)
       const kept: KeptConflict[] = []
       for (const change of brought) {
         const files = yield* writtenFiles(repo, target, change.files)
@@ -971,7 +974,6 @@ export interface Inputs {
   readonly mode: Mode
   readonly branches: Branches
   readonly skip: ReadonlyArray<string>
-  readonly afterMerge?: string
   readonly token: string
   readonly repository: string
   readonly runUrl?: string
@@ -981,10 +983,10 @@ export interface Inputs {
 /**
  * Reads and checks the inputs from the environment the action sets: `RECONCILE_TOKEN` (the GitHub
  * App installation token), `RECONCILE_RELEASE_BRANCH` and `RECONCILE_INTEGRATION_BRANCH` (default
- * `main` and `dev`), `RECONCILE_STABILIZATION_BRANCH` and `RECONCILE_AFTER_MERGE` (default none),
- * `RECONCILE_SKIP_BRANCHES` (one glob per line), `GITHUB_REF` (the pushed branch, which picks the
- * mode), `GITHUB_REPOSITORY`, and optionally `GITHUB_SERVER_URL` and `GITHUB_RUN_ID` for the link
- * in comments and `RUNNER_TEMP` for the folder of the clone.
+ * `main` and `dev`), `RECONCILE_STABILIZATION_BRANCH` (default none), `RECONCILE_SKIP_BRANCHES`
+ * (one glob per line), `GITHUB_REF` (the pushed branch, which picks the mode), `GITHUB_REPOSITORY`,
+ * and optionally `GITHUB_SERVER_URL` and `GITHUB_RUN_ID` for the link in comments and `RUNNER_TEMP`
+ * for the folder of the clone.
  */
 export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
@@ -1012,9 +1014,6 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       integration,
       ...(stabilization === undefined ? {} : { stabilization }),
     }
-    const afterMerge = input("RECONCILE_AFTER_MERGE", "") || undefined
-    if (afterMerge !== undefined && stabilization === undefined)
-      return yield* usage("after-merge needs a stabilization-branch: no other merge changes files")
 
     const skip = (env["RECONCILE_SKIP_BRANCHES"] ?? "")
       .split("\n")
@@ -1072,7 +1071,6 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       mode,
       branches,
       skip,
-      ...(afterMerge === undefined ? {} : { afterMerge }),
       token,
       repository,
       tempRoot,
@@ -1105,7 +1103,6 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
         api: makeGitHub({ repository: inputs.repository, token: inputs.token }),
         branches: inputs.branches,
         skip: inputs.skip,
-        ...(inputs.afterMerge === undefined ? {} : { afterMerge: inputs.afterMerge }),
         ...(inputs.runUrl === undefined ? {} : { runUrl: inputs.runUrl }),
       },
       gitAccess(inputs.token),

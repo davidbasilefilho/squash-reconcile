@@ -555,6 +555,7 @@ const prBranch = async (
 }
 
 describe("a stabilization branch into dev", () => {
+  const script = ".github/squash-reconcile/after-merge.sh"
   const branches = { release: "main", integration: "dev", stabilization: "next" }
 
   /** `next` and `dev` start from the same commit; then `next` gains squashes and `dev` a commit. */
@@ -583,27 +584,25 @@ describe("a stabilization branch into dev", () => {
   }
   const show = (box: Sandbox, file: string) => g(box.remote, "show", `dev:${file}`)
 
-  test("brings each change, keeps dev's lines where both changed, finishes with the command and says what was kept", async () => {
-    const { box, state, context } = await split(
-      [
-        { number: 5, files: { "b.txt": "b\n" } },
-        { number: 6, files: { "a.txt": "next\n", "built.txt": "next\n" } },
-      ],
-      { "a.txt": "dev\n", "built.txt": "dev\n", "c.txt": "c\n" },
-    )
-    const before = await remoteSha(box, "dev")
-    process.env["RECONCILE_TOKEN"] = "secret-token"
-    const runnerFile = process.env["GITHUB_ENV"]
-    process.env["GITHUB_ENV"] = "/runner/env"
-    const afterMerge = [
+  test("brings each change, keeps dev's lines where both changed, finishes with dev's script and says what was kept", async () => {
+    const text = [
       'echo "token=${RECONCILE_TOKEN:-none}" > built.txt',
       'git show "$RECONCILE_INTEGRATION_COMMIT:a.txt" >> built.txt',
       "git remote >> built.txt",
       'echo "files=${GITHUB_ENV:-none}" >> built.txt',
     ].join("\n")
-    const outcome = await succeeds(
-      reconcileStabilizationIntoIntegration(context({ afterMerge })),
-    ).finally(() => {
+    const { box, state, context } = await split(
+      [
+        { number: 5, files: { "b.txt": "b\n" } },
+        { number: 6, files: { "a.txt": "next\n", "built.txt": "next\n" } },
+      ],
+      { "a.txt": "dev\n", "built.txt": "dev\n", "c.txt": "c\n", [script]: text },
+    )
+    const before = await remoteSha(box, "dev")
+    process.env["RECONCILE_TOKEN"] = "secret-token"
+    const runnerFile = process.env["GITHUB_ENV"]
+    process.env["GITHUB_ENV"] = "/runner/env"
+    const outcome = await succeeds(reconcileStabilizationIntoIntegration(context())).finally(() => {
       delete process.env["RECONCILE_TOKEN"]
       if (runnerFile === undefined) delete process.env["GITHUB_ENV"]
       else process.env["GITHUB_ENV"] = runnerFile
@@ -613,7 +612,7 @@ describe("a stabilization branch into dev", () => {
     expect(await show(box, "a.txt")).toBe("dev")
     expect(await show(box, "b.txt")).toBe("b")
     expect(await show(box, "c.txt")).toBe("c")
-    // The command saw dev's commit, no token, no remote and no file that changes later steps.
+    // The script saw dev's commit, no token, no remote and no file that changes later steps.
     expect(await show(box, "built.txt")).toBe("token=none\ndev\nfiles=none")
     expect(await remoteIsAncestor(box, before, "dev")).toBe(true)
     expect(await remoteIsAncestor(box, await remoteSha(box, "next"), "dev")).toBe(true)
@@ -623,7 +622,7 @@ describe("a stabilization branch into dev", () => {
     expect(state.comments.get(6)?.[0]).not.toContain("built.txt")
 
     const after = await remoteSha(box, "dev")
-    const again = await succeeds(reconcileStabilizationIntoIntegration(context({ afterMerge })))
+    const again = await succeeds(reconcileStabilizationIntoIntegration(context()))
     expect(again._tag).toBe("AlreadyReconciled")
     expect(await remoteSha(box, "dev")).toBe(after)
     expect((await readdir(box.root)).sort()).toEqual(["remote.git", "runner", "seed"])
@@ -766,30 +765,33 @@ describe("a stabilization branch into dev", () => {
     },
   )
 
-  test("runs no program that the command left in a submodule", async () => {
+  test("runs no program that the script left in a submodule", async () => {
     const { box, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
       "c.txt": "c\n",
     })
     const recorded = await remoteSha(box, "dev")
-    await g(box.seed, "update-index", "--add", "--cacheinfo", `160000,${recorded},sub`)
-    await g(box.seed, "commit", "-q", "-m", "chore: submodule")
-    await g(box.seed, "push", "-q", "origin", "dev")
     const ran = join(box.root, "ran")
     const program = join(box.root, "program.sh")
     await Bun.write(program, `#!/bin/sh\ntouch "${ran}"\n`)
     await chmod(program, 0o755)
-    const afterMerge = [
+    const text = [
       `git clone -q "${box.remote}" sub`,
       `git -C sub checkout -q ${recorded}`,
       `git -C sub config core.fsmonitor "${program}"`,
       "echo built > built.txt; rm c.txt; mkdir c.txt; echo new > c.txt/new",
     ].join("\n")
 
-    await succeeds(reconcileStabilizationIntoIntegration(context({ afterMerge })))
+    await Bun.write(join(box.seed, script), text)
+    await g(box.seed, "add", script)
+    await g(box.seed, "update-index", "--add", "--cacheinfo", `160000,${recorded},sub`)
+    await g(box.seed, "commit", "-q", "-m", "chore: submodule")
+    await g(box.seed, "push", "-q", "origin", "dev")
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
 
     expect(await Bun.file(ran).exists()).toBe(false)
     expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe(
-      ".gitattributes\na.txt\nb.txt\nbuilt.txt\nc.txt\nsub",
+      ".gitattributes\n.github\na.txt\nb.txt\nbuilt.txt\nc.txt\nsub",
     )
     expect(await show(box, "built.txt")).toBe("built")
     expect(await show(box, "c.txt/new")).toBe("new")
@@ -866,14 +868,13 @@ describe("a stabilization branch into dev", () => {
     expect(outcomes.map(({ result }) => result)).toEqual(["skipped"])
   })
 
-  test("pushes nothing when the command fails, or when no pull request made the commit", async () => {
+  test("pushes nothing when the script fails, or when no pull request made the commit", async () => {
     const { box, state, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
-      "c.txt": "c\n",
+      [script]: "echo types are wrong\nfalse\necho not reached\n",
     })
     const before = await remoteSha(box, "dev")
 
-    const failing = context({ afterMerge: "echo types are wrong; false; echo not reached" })
-    const message = await failsWith(reconcileStabilizationIntoIntegration(failing))
+    const message = await failsWith(reconcileStabilizationIntoIntegration(context()))
     expect(message).toContain("types are wrong")
     expect(message).not.toContain("not reached")
 
@@ -882,6 +883,16 @@ describe("a stabilization branch into dev", () => {
       "not the squash of a pull request into it",
     )
     expect(await remoteSha(box, "dev")).toBe(before)
+  })
+
+  test("a script that only next has yet does not run", async () => {
+    const { box, context } = await split([{ number: 5, files: { [script]: "false\n" } }], {
+      "c.txt": "c\n",
+    })
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
+
+    expect(await show(box, script)).toBe("false")
   })
 
   test("merges again on a dev that moved before the push, and keeps the commit that landed", async () => {
@@ -903,7 +914,10 @@ describe("a stabilization branch into dev", () => {
   })
 
   test("a whole cycle keeps the branches in step: dev into next, next into main, main back down", async () => {
-    const { box, state, context } = await split([], { "a.txt": "2\n" })
+    const { box, state, context } = await split([], {
+      "a.txt": "2\n",
+      [script]: "echo no > file-of-the-script\n",
+    })
     const squash = async (from: string, into: string, number: number) => {
       const head = await remoteSha(box, from)
       await g(box.seed, "fetch", "-q", "origin")
@@ -924,12 +938,12 @@ describe("a stabilization branch into dev", () => {
     await squash("next", "main", 21)
     const devTree = await remoteTree(box, "dev")
 
-    await succeeds(reconcileIntegration(context({ afterMerge: "echo no > file-of-the-command" })))
+    await succeeds(reconcileIntegration(context()))
 
     expect(await remoteIsAncestor(box, await remoteSha(box, "main"), "next")).toBe(true)
     expect(await remoteTree(box, "next")).toBe(await remoteTree(box, "main"))
     expect(await remoteIsAncestor(box, await remoteSha(box, "next"), "dev")).toBe(true)
-    // Nothing new came from next, so no file of dev changed and the command did not run.
+    // Nothing new came from next, so no file of dev changed and the script did not run.
     expect(await remoteTree(box, "dev")).toBe(devTree)
   })
 })
@@ -1666,7 +1680,6 @@ describe("the entry point", () => {
     ["both", { RECONCILE_RELEASE_BRANCH: "dev" }, "must differ"],
     ["stabilization", { RECONCILE_STABILIZATION_BRANCH: "-x" }, "stabilization-branch"],
     ["stabilization", { RECONCILE_STABILIZATION_BRANCH: "dev" }, "must differ"],
-    ["stabilization", { RECONCILE_AFTER_MERGE: "true" }, "needs a stabilization-branch"],
   ])("rejects an unusable %s branch input", async (_, inputs, expected) => {
     const result = await run({ ...valid, ...inputs })
     expect(result.exitCode).toBe(1)

@@ -63,7 +63,6 @@ Keep it as a workflow of its own, so a failure here never holds up a release. Th
 | `release-branch`       | `main`  | The branch your releases go into                                                    |
 | `integration-branch`   | `dev`   | The branch your other pull requests go into                                         |
 | `stabilization-branch` | none    | The branch where a version is closed before its release, such as `next`             |
-| `after-merge`          | none    | A command that finishes the merge of that branch into `dev`                         |
 | `skip-branches`        | none    | Branches of open pull requests that are never touched, one name or pattern per line |
 
 **With other branch names**, set the two inputs, and use the same names in the workflow's `on.push.branches`, in the environment and in the rulesets.
@@ -88,19 +87,17 @@ Some projects squash `dev` into a third branch, such as `next`, to finish a vers
 
 **With this on, the action changes files on `dev`.** Where both branches changed the same lines, those of `dev` stay, and the pull request that lost lines gets a comment ([how it works](how-it-works.md#after-a-push-to-the-branch-that-closes-a-version)).
 
-If your repository has files that must be built again or checked after a merge, set `after-merge`. It is a Bash command that runs in the merged files. What it changes becomes part of the merge, and nothing is pushed if it fails:
+If your repository has files that must be built again or checked after a merge, add the Bash script `.github/squash-reconcile/after-merge.sh` to `dev`. The action finds it there and runs it in the merged files, and it stops at the first command that fails. What it changes becomes part of the merge, and nothing is pushed if it fails:
 
-```yaml
-stabilization-branch: next
-after-merge: |
-  bun install --frozen-lockfile --ignore-scripts
-  bun run build
-  bun run check
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run build
+bun run check
 ```
 
-Mark built files as `linguist-generated` in `.gitattributes`, so the comment leaves them out. Install the tools the command needs in a step before the action. In the command, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
+Mark built files as `linguist-generated` in `.gitattributes`, so the comment leaves them out. Install the tools the script needs in a step before the action. In the script, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
 
-The command does not receive the token. But it runs your repository's code, and that of the packages the code installs, on the machine that holds it. So everyone who can merge into `next` or `dev` has to be someone you trust with the key.
+The script does not receive the token. But it runs your repository's code, and that of the packages the code installs, on the machine that holds it. So everyone who can merge into `next` or `dev` has to be someone you trust with the key.
 
 ## In an organization
 
@@ -128,7 +125,7 @@ If you are the only one who can merge, that adds no risk. Before you give someon
 | not the merge of exactly one pull request    | Something other than one pull request from `dev` moved `main`. Bring `main` into `dev` yourself, with a pull request       |
 | differs from the tree of the released head   | `main` has something `dev` never had, such as a fix made there directly. Bring it into `dev` yourself, with a pull request |
 | not a push to `main` or `dev`                | The workflow runs for another branch, or the inputs name other branches than `on.push.branches`                            |
-| the after-merge command failed               | Merge `next` into a branch of `dev`, fix what the message shows, and open a pull request into `dev`                        |
+| after-merge.sh failed                        | Merge `next` into a branch of `dev`, fix what the message shows, and open a pull request into `dev`                        |
 | not the squash of a pull request into it     | Someone pushed to `next` without a pull request. Bring that commit into `dev` yourself, with a pull request                |
 | is not a protected branch                    | Add a ruleset to both branches first                                                                                       |
 | is not a plain branch name                   | Use a branch name with only letters, digits, `.`, `_`, `-` and `/`, up to 200 characters                                   |
