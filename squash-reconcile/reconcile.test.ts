@@ -717,10 +717,26 @@ describe("a stabilization branch into dev", () => {
     {
       name: "a file dev changed, renamed to a free name next to a conflict",
       base: { a: "a\n1\n2\n3\n", y: "y\n" },
-      next: { a: null, x: "a\n1\n2\n3\n", y: "next\n" },
+      next: { a: null, x: "next\n1\n2\n3\n", y: "next\n" },
       dev: { a: "a\n1\n2\n3\ndev\n", y: "dev\n" },
-      files: { x: "a\n1\n2\n3\ndev", y: "dev" },
+      files: { x: "next\n1\n2\n3\ndev", y: "dev" },
       kept: "`y`",
+    },
+    {
+      name: "a file dev copied and then changed, renamed to the copy's name",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", x: "a\n1\n2\n3\n" },
+      files: { a: "a\n1\n2\n3\ndev", x: "a\n1\n2\n3", y: "y" },
+      kept: "`a`",
+    },
+    {
+      name: "a file dev changed and a folder dev added to, both renamed onto each other",
+      base: { a: "a\n1\n2\n3\n", "lib/m": "m\n1\n2\n" },
+      next: { a: null, "lib/m": null, b: "a\n1\n2\n3\n", "a/m": "m\n1\n2\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", b: "mine\n", "lib/n": "n\n" },
+      files: { a: "a\n1\n2\n3\ndev", b: "mine", "lib/n": "n" },
+      kept: "`a`, `b`",
     },
     {
       name: "a file in a folder dev split",

@@ -347,12 +347,8 @@ const bringCommit = (
         )
       return { tip: yield* mergeOurs(repo, tip, commit, message), brought: undefined }
     }
-    const merged = yield* merge(repo, tip, commit, message, { followFolders: true })
-    if (merged._tag === "Merged")
-      return { tip: merged.commit, brought: { number: pull.number, files: [] } }
-    const settled = yield* mergePreferOurs(repo, tip, commit, message)
-    const files = [...new Set([...merged.files, ...settled.restored])].sort()
-    return { tip: settled.commit, brought: { number: pull.number, files } }
+    const merged = yield* mergePreferOurs(repo, tip, commit, message)
+    return { tip: merged.commit, brought: { number: pull.number, files: merged.files } }
   })
 
 /**
@@ -480,6 +476,10 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
 
       const script = brought.length > 0 ? yield* textOf(repo, target, afterMergeScript) : undefined
       if (script !== undefined) tip = yield* finishMerge(ctx, script, tip, target)
+      else if (brought.length > 0)
+        yield* Console.log(
+          `${integration} has no ${afterMergeScript}, so the merged files stay as they are`,
+        )
       const kept: KeptConflict[] = []
       for (const change of brought) {
         const files = yield* writtenFiles(repo, target, change.files)
