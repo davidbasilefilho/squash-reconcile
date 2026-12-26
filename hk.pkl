@@ -1,0 +1,43 @@
+amends "package://github.com/jdx/hk/releases/download/v2.18.0/hk@2.18.0#/Config.pkl"
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stage = true
+    stash = "git"
+    steps {
+      ["lint"] {
+        batch = true
+        glob = "**/*.ts"
+        fix = new Command {
+          argv = List("mise", "run", "lint:fix", "--", "--no-error-on-unmatched-pattern", "--", "{{files}}")
+        }
+      }
+      ["workflows"] {
+        glob = List(".github/**/*.yml", ".github/**/*.yaml")
+        check = new Command {
+          argv = List("mise", "run", "lint:workflows")
+        }
+      }
+      ["format"] {
+        depends = "lint"
+        batch = true
+        glob = "**/*"
+        fix = new Command {
+          argv = List("mise", "run", "fmt", "--", "--no-error-on-unmatched-pattern", "--", "{{files}}")
+        }
+      }
+    }
+  }
+
+  ["commit-msg"] {
+    steps {
+      // The same grammar as the title check of the branch-model job.
+      ["title"] {
+        check = new Command {
+          argv = List("bun", "scripts/commit-title.ts", "message", "{{commit_msg_file}}")
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,95 @@
+# Development
+
+This page is for working on Squash Reconcile itself: setting up a clone, running the checks and getting a change released. The rules every change follows are in [AGENTS.md](../AGENTS.md).
+
+## Start here
+
+Install [mise](https://mise.jdx.dev/getting-started.html), then run this in a fresh clone:
+
+```sh
+mise trust && mise install
+bun install --frozen-lockfile
+mise run verify
+```
+
+After that, a normal change goes like this:
+
+1. Branch from `dev`, as `release/<version>/<type>/<change>`, or as `<type>/<change>` when the change has no release yet.
+2. Make the change, with a test if it changes what a run does.
+3. Run `mise run verify`. It runs every check and changes no file.
+4. Open a pull request into `dev`, with a title like `:wrench: fix(action): keep the author's commit` ([titles](#titles)).
+
+## The stack
+
+The action is a composite GitHub Action written in TypeScript. [Bun](https://bun.sh) runs it with no build step, and also checks the types, lints, formats and runs the tests. [Effect](https://effect.website) handles effects, errors and the validation of data. [mise](https://mise.jdx.dev) installs the tools and holds the commands, [hk](https://hk.jdx.dev) runs the Git hooks, and [arbitre](https://github.com/jdx/arbitre) checks the workflows.
+
+## Commands
+
+`mise.toml` is the one source of commands. The `package.json` scripts, the Git hooks and CI call it.
+
+| Task                       | What it does                                                             |
+| -------------------------- | ------------------------------------------------------------------------ |
+| `verify`                   | Everything below that only checks: types, lint, workflows, format, tests |
+| `check`                    | Checks the types                                                         |
+| `lint`, `lint:fix`         | Lints the code, or also fixes it                                         |
+| `lint:workflows`           | Checks the GitHub workflows                                              |
+| `fmt`, `fmt:check`         | Formats the files, or only checks them                                   |
+| `test`                     | Runs the tests                                                           |
+| `bench`                    | Measures the Git commands and requests of a run                          |
+| `bump:patch`, `bump:minor` | Raises the version                                                       |
+| `prepare`                  | Installs the Git hooks. `bun install` runs it for you                    |
+
+## Layout
+
+```text
+action.yml          what a repository that uses the action calls
+src/main.ts         the entry point
+src/reconcile.ts    what a run decides and does
+src/git.ts          the Git commands
+src/github.ts       the requests to GitHub
+bench/              the measurements of a run
+scripts/            the check of commit and pull request titles
+tests/              the checks of the action's file, the package and the README
+```
+
+The tests of a run build real Git repositories in a temporary folder and use a stand-in for GitHub, so they need no network and no token.
+
+## Titles
+
+Every commit and pull request title reads `<emoji> <type>(<scope>): <summary>`, as in HolyAgent. The emoji is the text code, and each type has one:
+
+| Emoji         | Types                                                         |
+| ------------- | ------------------------------------------------------------- |
+| `:tada:`      | `feat`, `perf`, `release`                                     |
+| `:wrench:`    | `fix`                                                         |
+| `:blue_book:` | `docs`                                                        |
+| `:broom:`     | `chore`, `refactor`, `test`, `ci`, `build`, `style`, `revert` |
+
+The scope is optional, and comes from the list in `scripts/commit-title.ts`. A Git hook checks each commit, and the `branch-model` check does the same for the pull request, because its title becomes the commit on `dev`.
+
+## Checks on a pull request
+
+| Check          | What it proves                                                                                     |
+| -------------- | -------------------------------------------------------------------------------------------------- |
+| `branch-model` | The title is right, and a pull request into `main` comes from the current `dev`                    |
+| `check`        | `mise run verify` passes, and the version is newer than the one on `main`                          |
+| `action`       | The action installs and starts as it does in a repository that uses it. It sends nothing to GitHub |
+
+Pushes to `dev` and `main` run `check` and `action` again before anything is published.
+
+## Releases
+
+Versions are `0.X.Y`, and the version is only in `package.json`. The first pull request after a release raises it with `mise run bump:patch` or `mise run bump:minor`, because every change must carry a version newer than the one on `main`.
+
+- **A push to `dev`** publishes a pre-release, such as `v0.1.0-dev.2026-12-26.15-30-00.g1a2b3c4`.
+- **A push to `main`** publishes the release, such as `v0.1.0`. To make one, open a pull request from `dev` into `main` titled `:tada: release: Squash Reconcile 0.1.0`.
+
+Both publish only from a protected branch. Running a workflow again changes nothing that is already published, and a version is never replaced: a fix takes a new one.
+
+This repository uses its own action to keep `main` and `dev` together (`.github/workflows/reconcile.yml`). Until the [setup](setup.md) is done here, a run on `dev` only warns and a run on `main` fails.
+
+## Dependencies
+
+`package.json` and `mise.toml` name the oldest version accepted, and `bun.lock` and `mise.lock` record the exact ones. To update them, run `bun update` and `mise upgrade && mise lock`, then `mise run verify`. Bun installs nothing that was published less than a day ago (`bunfig.toml`).
+
+Actions of other projects are named by their full commit SHA, with the version in a comment, because a tag can be moved to other code.

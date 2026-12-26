@@ -1,0 +1,28 @@
+{
+  "name": "squash-reconcile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A GitHub Action that keeps a squash-only release branch, its integration branch and the open pull requests free of the conflicts squash merges cause.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "bench": "mise run bench",
+    "bump:minor": "mise run bump:minor",
+    "bump:patch": "mise run bump:patch",
+    "check": "mise run check",
+    "fmt": "mise run fmt",
+    "fmt:check": "mise run fmt:check",
+    "lint": "mise run lint",
+    "lint:fix": "mise run lint:fix",
+    "prepare": "mise run prepare",
+    "test": "mise run test",
+    "verify": "mise run verify"
+  },
+  "dependencies": {
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.0.0",
+    "eslint-plugin-jsdoc": "^65.0.0"
+  }
+}

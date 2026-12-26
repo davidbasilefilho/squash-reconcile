@@ -1,0 +1,76 @@
+name: Tag and release
+description: >-
+  Use in a job with contents: write, after checking out the commit being released. Reads the version
+  from package.json, creates the tag v<version> on that commit and a GitHub release for it.
+  Re-running on the same commit changes nothing; a tag on another commit fails the job.
+
+inputs:
+  prerelease:
+    description: >-
+      Whether to publish a development pre-release, whose version carries the commit's UTC time and
+      short SHA and which never becomes the latest release.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # Values reach the script through env, never interpolated into it.
+    - name: Create the tag and the release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PRERELEASE: ${{ inputs.prerelease }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+
+        # The anchored match also keeps a newline out of the tag name.
+        number='(0|[1-9][0-9]*)'
+        version="$(jq -r .version package.json)"
+        if ! [[ "$version" =~ ^0\.${number}\.${number}$ ]]; then
+          echo "::error::The version ${version} in package.json is not 0.X.Y."
+          exit 1
+        fi
+        if [ "$PRERELEASE" = "true" ]; then
+          time="$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y-%m-%d.%H-%M-%S "$SHA")"
+          version="${version}-dev.${time}.g${SHA:0:7}"
+        fi
+        tag="v${version}"
+
+        # Only a 404 means the tag is absent: any other failure must not look like "absent".
+        if ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha' 2>&1)"; then
+          read -r type found <<<"$ref"
+          # An annotated tag points at a tag object, which points at the commit.
+          if [ "$type" = "tag" ]; then
+            found="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${found}" --jq .object.sha)"
+          fi
+          if [ "$found" != "$SHA" ]; then
+            echo "::error::The tag ${tag} already exists on ${found}, not on ${SHA}. Bump the version."
+            exit 1
+          fi
+        elif ! grep -q "HTTP 404" <<<"$ref"; then
+          echo "::error::Could not look up the tag ${tag}: ${ref}"
+          exit 1
+        fi
+
+        if release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" 2>&1)"; then
+          echo "The release ${tag} exists; nothing to do."
+          exit 0
+        elif ! grep -q "HTTP 404" <<<"$release"; then
+          echo "::error::Could not look up the release ${tag}: ${release}"
+          exit 1
+        fi
+
+        args=(--target "$SHA" --title "Squash Reconcile ${version}" --generate-notes)
+        if [ "$PRERELEASE" = "true" ]; then
+          args+=(--prerelease --latest=false)
+        else
+          # Without a start tag GitHub picks the previous tag by date, which can be a development
+          # tag and would cut the notes short, so start from the newest older stable release.
+          stable="$(gh release list --exclude-pre-releases --exclude-drafts --limit 200 --json tagName --jq '.[].tagName')"
+          previous="$(printf '%s\n%s\n' "$stable" "$tag" |
+            grep -E "^v0\.${number}\.${number}\$" | sort -uV | grep -x -B1 -- "$tag" | head -n1)"
+          if [ "$previous" != "$tag" ]; then args+=(--notes-start-tag "$previous"); fi
+        fi
+        gh release create "$tag" "${args[@]}"

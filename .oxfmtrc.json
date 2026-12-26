@@ -1,0 +1,9 @@
+{
+  "semi": false,
+  "printWidth": 100,
+  "bracketSameLine": true,
+  "sortImports": true,
+  "sortPackageJson": true,
+  "jsdoc": true,
+  "ignorePatterns": ["/bun.lock"]
+}
