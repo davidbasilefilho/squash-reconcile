@@ -12,6 +12,14 @@
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["squash-reconcile", "src", "scripts", "tests", "bench"],
+  "include": [
+    "squash-reconcile",
+    "release",
+    "check-pull-request",
+    "src",
+    "scripts",
+    "tests",
+    "bench"
+  ],
   "exclude": ["**/node_modules"]
 }

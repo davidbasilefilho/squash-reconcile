@@ -2,7 +2,9 @@ import { expect, test } from "bun:test"
 
 import { Effect } from "effect"
 
-import { checkMessage, checkTitle } from "../scripts/commit-title.ts"
+import { checkMessage, repositoryGrammar } from "../scripts/commit-title.ts"
+
+const grammar = await Effect.runPromise(repositoryGrammar)
 
 const accepts = <E>(effect: Effect.Effect<unknown, E>) =>
   Effect.runPromise(
@@ -23,12 +25,13 @@ test("a title is an emoji shortcode, its own type, a known scope and a summary",
     [":wrench: fix(unknown): a scope not in the list", false],
     [":wrench: fix:no space", false],
   ]
-  for (const [title, valid] of cases) expect(await accepts(checkTitle(title)), title).toBe(valid)
+  for (const [title, valid] of cases)
+    expect(await accepts(checkMessage(grammar, title)), title).toBe(valid)
 })
 
 test("a commit message is judged by its first real line, and Git's own subjects pass", async () => {
-  expect(await accepts(checkMessage("\n# comment\n:wrench: fix: x\n\nbody\n"))).toBe(true)
-  expect(await accepts(checkMessage("Merge branch 'dev' into feature\n"))).toBe(true)
-  expect(await accepts(checkMessage("update things\n\n:wrench: fix: x\n"))).toBe(false)
-  expect(await accepts(checkMessage("\n"))).toBe(false)
+  expect(await accepts(checkMessage(grammar, "\n# comment\n:wrench: fix: x\n\nbody\n"))).toBe(true)
+  expect(await accepts(checkMessage(grammar, "Merge branch 'dev' into feature\n"))).toBe(true)
+  expect(await accepts(checkMessage(grammar, "update things\n\n:wrench: fix: x\n"))).toBe(false)
+  expect(await accepts(checkMessage(grammar, "\n"))).toBe(false)
 })

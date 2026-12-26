@@ -39,6 +39,8 @@ runs:
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version: "^1.5.0"
+        # Another job of the repository can write to the cache, so this Bun never comes from it.
+        no-cache: true
     # The actions' own dependencies, from their own lockfile, without install scripts. Everything runs
     # in the folder of this repository's files, never in the workspace, so no file of the repository being reconciled
     # (a bunfig.toml, an .env, a node_modules) can configure the program that holds the token.

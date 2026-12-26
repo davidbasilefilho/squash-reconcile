@@ -1,6 +1,6 @@
 import { Data, Effect, Schema } from "effect"
 
-/** A GitHub request failed, or its answer was not what the reconciler expects. */
+/** A GitHub request failed, or its answer was not what the action expects. */
 export class ApiError extends Data.TaggedError("ApiError")<{
   readonly detail: string
   readonly status?: number
@@ -11,7 +11,8 @@ export class ApiError extends Data.TaggedError("ApiError")<{
   }
 }
 
-const open = <Fields extends Schema.Struct.Fields>(fields: Fields) =>
+/** A schema of the fields an action reads from an object, which may have others. */
+export const open = <Fields extends Schema.Struct.Fields>(fields: Fields) =>
   Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, Schema.Unknown)])
 
 const Repo = open({ id: Schema.Number, full_name: Schema.String })
@@ -65,26 +66,36 @@ export interface GitHubOptions {
 const pageSize = 100
 const maxPages = 10
 
-/** The GitHub client over the REST API. The token goes only in the Authorization header. */
-export const makeGitHub = (options: GitHubOptions): GitHubApi => {
+/** What is sent with a request. */
+interface Body {
+  readonly type: string
+  readonly data: string | Blob
+}
+
+/**
+ * Sends requests about one repository to the REST API of GitHub and decodes the answers. The token
+ * goes only in the Authorization header.
+ */
+export const makeClient = (options: GitHubOptions) => {
   const base = `${options.baseUrl ?? "https://api.github.com"}/repos/${options.repository}`
+  const uploads = `${options.baseUrl ?? "https://uploads.github.com"}/repos/${options.repository}`
   const send = options.fetch ?? fetch
 
-  const request = (method: string, path: string, body?: unknown) =>
+  const request = (method: string, root: string, path: string, body?: Body, timeout = 20000) =>
     Effect.tryPromise({
       try: async () => {
-        const response = await send(`${base}${path}`, {
+        const response = await send(`${root}${path}`, {
           method,
           headers: {
             Authorization: `Bearer ${options.token}`,
             Accept: "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+            ...(body === undefined ? {} : { "Content-Type": body.type }),
           },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          ...(body === undefined ? {} : { body: body.data }),
           cache: "no-store",
           redirect: "error",
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(timeout),
         })
         const text = await response.text()
         return { status: response.status, text }
@@ -112,19 +123,36 @@ export const makeGitHub = (options: GitHubOptions): GitHubApi => {
       ),
     ) as Effect.Effect<S["Type"], ApiError, never>
 
+  const accepted = (method: string, path: string, answer: { status: number; text: string }) =>
+    answer.status >= 200 && answer.status < 300
+      ? Effect.succeed(answer.text)
+      : Effect.fail(
+          new ApiError({
+            detail: `${method} ${path} failed: ${message(answer.text)}`,
+            status: answer.status,
+          }),
+        )
+
   const expect2xx = (method: string, path: string, body?: unknown) =>
-    request(method, path, body).pipe(
-      Effect.flatMap(({ status, text }) =>
-        status >= 200 && status < 300
-          ? Effect.succeed(text)
-          : Effect.fail(
-              new ApiError({ detail: `${method} ${path} failed: ${message(text)}`, status }),
-            ),
-      ),
-    )
+    request(
+      method,
+      base,
+      path,
+      body === undefined ? undefined : { type: "application/json", data: JSON.stringify(body) },
+    ).pipe(Effect.flatMap((answer) => accepted(method, path, answer)))
 
   const get = <S extends Schema.Top>(schema: S, path: string) =>
     expect2xx("GET", path).pipe(Effect.flatMap((text) => decode(schema, path, text)))
+
+  const write = <S extends Schema.Top>(schema: S, method: string, path: string, body: unknown) =>
+    expect2xx(method, path, body).pipe(Effect.flatMap((text) => decode(schema, path, text)))
+
+  // A release file can be large, so an upload has more time than other requests.
+  const upload = <S extends Schema.Top>(schema: S, path: string, file: Blob) =>
+    request("POST", uploads, path, { type: "application/octet-stream", data: file }, 600000).pipe(
+      Effect.flatMap((answer) => accepted("POST", path, answer)),
+      Effect.flatMap((text) => decode(schema, path, text)),
+    )
 
   const paged = <S extends Schema.Top>(schema: S, path: string, limit = maxPages) =>
     Effect.gen(function* () {
@@ -141,9 +169,38 @@ export const makeGitHub = (options: GitHubOptions): GitHubApi => {
       return items
     })
 
-  const query = (parameters: Record<string, string>) =>
-    `?${new URLSearchParams(parameters).toString()}`
+  return {
+    /** Sends a request whose answer is not read. */
+    send: (method: string, path: string, body?: unknown) =>
+      expect2xx(method, path, body).pipe(Effect.asVoid),
+    /** Reads one answer. */
+    get,
+    /** Reads every page of a list, up to `limit` pages. */
+    paged,
+    /** Sends a change and reads the answer. */
+    write,
+    /** Sends a file to the host GitHub has for uploads, and reads the answer. */
+    upload,
+  }
+}
 
+/** The requests about one repository, for the actions to build their own on. */
+export type GitHubClient = ReturnType<typeof makeClient>
+
+/** What `request` reads, or undefined when GitHub answers that there is no such thing (404). */
+export const orAbsent = <A>(request: Effect.Effect<A, ApiError>) =>
+  request.pipe(
+    Effect.catch((error) =>
+      error.status === 404 ? Effect.succeed(undefined) : Effect.fail(error),
+    ),
+  )
+
+const query = (parameters: Record<string, string>) =>
+  `?${new URLSearchParams(parameters).toString()}`
+
+/** The GitHub operations of the reconciler, over the REST API. */
+export const makeGitHub = (options: GitHubOptions): GitHubApi => {
+  const { get, paged, send } = makeClient(options)
   return {
     commitPulls: (sha) => paged(PullSchema, `/commits/${sha}/pulls`, 2),
     openPulls: (target) => paged(PullSchema, `/pulls${query({ state: "open", base: target })}`),
@@ -158,7 +215,6 @@ export const makeGitHub = (options: GitHubOptions): GitHubApi => {
         Effect.map((found) => found.protected),
       ),
     comments: (number) => paged(CommentSchema, `/issues/${number}/comments`),
-    comment: (number, body) =>
-      expect2xx("POST", `/issues/${number}/comments`, { body }).pipe(Effect.asVoid),
+    comment: (number, body) => send("POST", `/issues/${number}/comments`, { body }),
   }
 }
