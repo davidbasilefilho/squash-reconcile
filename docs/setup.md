@@ -10,7 +10,7 @@ You need:
 - **Squash as the only merge method.** In Settings, General, Pull Requests, turn off "Allow merge commits" and "Allow rebase merging".
 - **Environments and rulesets in your plan.** Public repositories have both on every plan. A private repository needs GitHub Pro, Team or Enterprise ([GitHub's page on environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)).
 - **github.com.** GitHub Enterprise Server is not supported.
-- **Git 2.38 or newer on the runner.** `ubuntu-latest` has it.
+- **Git 2.38 or newer on the runner**, or 2.43 with a branch that closes a version. `ubuntu-latest` has both.
 
 If the ruleset of `dev` has "Require branches to be up to date before merging", consider turning it off. The action leaves alone a pull request that already merges cleanly, so with that rule you still update those by hand.
 
@@ -57,12 +57,13 @@ Keep it as a workflow of its own, so a failure here never holds up a release. Th
 
 ## Inputs
 
-| Input                | Default | What it is                                                                          |
-| -------------------- | ------- | ----------------------------------------------------------------------------------- |
-| `token`              | none    | The App's token, from the step before. Required                                     |
-| `release-branch`     | `main`  | The branch your releases go into                                                    |
-| `integration-branch` | `dev`   | The branch your other pull requests go into                                         |
-| `skip-branches`      | none    | Branches of open pull requests that are never touched, one name or pattern per line |
+| Input                  | Default | What it is                                                                          |
+| ---------------------- | ------- | ----------------------------------------------------------------------------------- |
+| `token`                | none    | The App's token, from the step before. Required                                     |
+| `release-branch`       | `main`  | The branch your releases go into                                                    |
+| `integration-branch`   | `dev`   | The branch your other pull requests go into                                         |
+| `stabilization-branch` | none    | The branch where a version is closed before its release, such as `next`             |
+| `skip-branches`        | none    | Branches of open pull requests that are never touched, one name or pattern per line |
 
 **With other branch names**, set the two inputs, and use the same names in the workflow's `on.push.branches`, in the environment and in the rulesets.
 
@@ -76,6 +77,28 @@ skip-branches: |
 
 A pattern that starts with `!` means every branch except the ones it names, so `!main` skips nearly everything.
 
+## With a branch that closes a version
+
+Some projects squash `dev` into a third branch, such as `next`, to finish a version there while `dev` moves on to the one after it. The release then goes from `next` to `main`. To have the action bring the fixes of `next` into `dev` by itself:
+
+1. Give `next` the same ruleset as `dev`, with the App on its bypass list.
+2. Add `next` to the workflow's `on.push.branches` and to the branches of the `reconcile` environment.
+3. Set `stabilization-branch: next`.
+
+**With this on, the action changes files on `dev`.** Where both branches changed the same lines, those of `dev` stay, and the pull request that lost lines gets a comment ([how it works](how-it-works.md#after-a-push-to-the-branch-that-closes-a-version)).
+
+If your repository has files that must be built again or checked after a merge, add the Bash script `.github/squash-reconcile/after-merge.sh` to `dev`. The action finds it there and runs it in the merged files, and it stops at the first command that fails. What it changes becomes part of the merge, and nothing is pushed if it fails:
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run build
+bun run check
+```
+
+Mark built files as `linguist-generated` in `.gitattributes`, so the comment leaves them out. Install the tools the script needs in a step before the action. In the script, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
+
+The script does not receive the token. But it runs your repository's code, and that of the packages the code installs, on the machine that holds it. So everyone who can merge into `next` or `dev` has to be someone you trust with the key.
+
 ## In an organization
 
 The steps are the same, with these differences:
@@ -86,7 +109,7 @@ The steps are the same, with these differences:
 
 ## What you trust with it
 
-**Anyone who can merge into `main` or `dev` controls code that runs with the App's key.** That person could change the workflow, read the key, and push to `dev` past every rule. The key keeps working after the change is reverted.
+**Anyone who can merge into `main`, `dev` or the branch that closes a version controls code that runs with the App's key.** That person could change the workflow, read the key, and push to `dev` past every rule. The key keeps working after the change is reverted.
 
 If you are the only one who can merge, that adds no risk. Before you give someone else merge access, require an approving review on every pull request into `dev`. A review rule for certain files is not enough, because the workflow file is not the only one a job reads.
 
@@ -102,6 +125,8 @@ If you are the only one who can merge, that adds no risk. Before you give someon
 | not the merge of exactly one pull request    | Something other than one pull request from `dev` moved `main`. Bring `main` into `dev` yourself, with a pull request       |
 | differs from the tree of the released head   | `main` has something `dev` never had, such as a fix made there directly. Bring it into `dev` yourself, with a pull request |
 | not a push to `main` or `dev`                | The workflow runs for another branch, or the inputs name other branches than `on.push.branches`                            |
+| after-merge.sh failed                        | Merge `next` into a branch of `dev`, fix what the message shows, and open a pull request into `dev`                        |
+| not the squash of a pull request into it     | Someone pushed to `next` without a pull request. Bring that commit into `dev` yourself, with a pull request                |
 | is not a protected branch                    | Add a ruleset to both branches first                                                                                       |
 | is not a plain branch name                   | Use a branch name with only letters, digits, `.`, `_`, `-` and `/`, up to 200 characters                                   |
 

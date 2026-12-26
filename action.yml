@@ -18,10 +18,17 @@ inputs:
   integration-branch:
     description: The branch that receives the other pull requests, by squash.
     default: dev
+  stabilization-branch:
+    description: >-
+      The branch where a version is closed while the integration branch moves on to the next one, for
+      example `next`. Releases then come from it, and what it gains is merged into the integration
+      branch, whose own lines stay where both changed the same ones. Empty means there is none, and
+      then no merge ever changes a file of the integration branch.
+    default: ""
   skip-branches:
     description: >-
       Pull request branches never to update, one glob per line (for example `state/**`). Pull
-      requests from forks and the two long-lived branches are always skipped.
+      requests from forks and the long-lived branches are always skipped.
     default: ""
 
 runs:
@@ -46,5 +53,6 @@ runs:
         RECONCILE_TOKEN: ${{ inputs.token }}
         RECONCILE_RELEASE_BRANCH: ${{ inputs.release-branch }}
         RECONCILE_INTEGRATION_BRANCH: ${{ inputs.integration-branch }}
+        RECONCILE_STABILIZATION_BRANCH: ${{ inputs.stabilization-branch }}
         RECONCILE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
       run: bun --no-env-file src/main.ts
