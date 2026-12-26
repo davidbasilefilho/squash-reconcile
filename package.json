@@ -1,6 +1,6 @@
 {
   "name": "worker-app",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Ready-made GitHub Actions that do the routine work of a repository through a GitHub App of its owner.",
   "license": "Apache-2.0",
