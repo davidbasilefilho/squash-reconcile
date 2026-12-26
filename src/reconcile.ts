@@ -354,12 +354,11 @@ const bringCommit = (
       return { tip: yield* mergeOurs(repo, tip, commit, message), brought: undefined }
     }
     const merged = yield* merge(repo, tip, commit, message, { followFolders: true })
-    return merged._tag === "Merged"
-      ? { tip: merged.commit, brought: { number: pull.number, files: [] } }
-      : {
-          tip: yield* mergePreferOurs(repo, tip, commit, message),
-          brought: { number: pull.number, files: merged.files },
-        }
+    if (merged._tag === "Merged")
+      return { tip: merged.commit, brought: { number: pull.number, files: [] } }
+    const settled = yield* mergePreferOurs(repo, tip, commit, message)
+    const files = [...new Set([...merged.files, ...settled.restored])].sort()
+    return { tip: settled.commit, brought: { number: pull.number, files } }
   })
 
 /**

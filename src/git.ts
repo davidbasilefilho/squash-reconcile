@@ -28,8 +28,6 @@ export interface GitRepo {
 export interface GitResult {
   readonly code: number
   readonly stdout: string
-  /** `stdout` as Git wrote it, for file names that are not UTF-8. */
-  readonly bytes: Uint8Array
   readonly stderr: string
 }
 
@@ -112,22 +110,16 @@ export const git = (repo: GitRepo, args: ReadonlyArray<string>) => run(repo.dir,
 const remoteGit = (repo: GitRepo, args: ReadonlyArray<string>) =>
   run(repo.dir, repo.auth ?? repo.env, args)
 
-const run = (
-  dir: string,
-  env: Readonly<Record<string, string>>,
-  args: ReadonlyArray<string>,
-  input: Uint8Array = new Uint8Array(),
-) =>
+const run = (dir: string, env: Readonly<Record<string, string>>, args: ReadonlyArray<string>) =>
   Effect.tryPromise({
     try: async (): Promise<GitResult> => {
-      const result = await $`git -C ${dir} ${args} < ${input}`
+      const result = await $`git -C ${dir} ${args}`
         .env({ ...inherited(), ...env })
         .quiet()
         .nothrow()
       return {
         code: result.exitCode,
         stdout: result.stdout.toString(),
-        bytes: result.stdout,
         stderr: result.stderr.toString(),
       }
     },
@@ -258,6 +250,37 @@ const ownPath = (path: string, ours: string, theirs: string) =>
   path.replace(new RegExp(`~(?:${ours}|${theirs})(?:_\\d+)?$`), "")
 
 /**
+ * Runs `git merge-tree`. With `followFolders`, a file that one side added to a folder the other
+ * renamed moves to the new folder. When the other side split the folder there is no single new one,
+ * and Git reports a conflict in no file: then the file stays where it was added.
+ */
+const mergeTree = (
+  repo: GitRepo,
+  followFolders: boolean,
+  options: ReadonlyArray<string>,
+  ours: string,
+  theirs: string,
+) =>
+  Effect.gen(function* () {
+    const attempt = (renames: string) =>
+      git(repo, [
+        "-c",
+        `merge.directoryRenames=${renames}`,
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "-z",
+        ...options,
+        ours,
+        theirs,
+      ])
+    if (!followFolders) return yield* attempt("conflict")
+    const result = yield* attempt("true")
+    const named = result.stdout.split("\0").slice(1).join("")
+    return result.code === 1 && named === "" ? yield* attempt("false") : result
+  })
+
+/**
  * Merges `theirs` into `ours` with a merge commit whose parents are `ours` then `theirs`, without a
  * work tree: `git merge-tree` computes the result with the same merge algorithm as `git merge`, and
  * `git commit-tree` records it. Nothing is checked out: the clone's work tree stays empty. A
@@ -273,17 +296,7 @@ export const merge = (
   { followFolders = false } = {},
 ) =>
   Effect.gen(function* () {
-    const result = yield* git(repo, [
-      "-c",
-      `merge.directoryRenames=${followFolders ? "true" : "conflict"}`,
-      "merge-tree",
-      "--write-tree",
-      "--name-only",
-      "--no-messages",
-      "-z",
-      ours,
-      theirs,
-    ])
+    const result = yield* mergeTree(repo, followFolders, ["--name-only"], ours, theirs)
     const [tree, ...rest] = result.stdout.split("\0")
     if (result.code === 1) {
       const paths = rest.filter((file) => file !== "")
@@ -297,6 +310,12 @@ export const merge = (
     return { _tag: "Merged", commit: yield* commitTree(repo, tree, ours, theirs, message) } as const
   })
 
+/** The paths `git diff <args>` lists. */
+const pathsOf = (repo: GitRepo, args: ReadonlyArray<string>) =>
+  gitOut(repo, ["diff", "--name-only", "-z", ...args]).pipe(
+    Effect.map((output) => output.split("\0").filter((path) => path !== "")),
+  )
+
 /** The clone with an index of its own, so a tree can be built without the clone's. */
 const withIndex = (repo: GitRepo, name: string): GitRepo => ({
   ...repo,
@@ -306,28 +325,18 @@ const withIndex = (repo: GitRepo, name: string): GitRepo => ({
 /**
  * Merges `theirs` into `ours` like `merge`, but never conflicts: `ours` stays wherever the two
  * changed the same lines, one deleted what the other changed, or one put a folder or a link where
- * the other has a file. Everything else merges as usual, with `followFolders`.
+ * the other has a file. A file that `ours` changed also stays when `theirs` renamed it to a name
+ * that `ours` uses. Everything else merges as usual, with `followFolders`. Returns the merge and
+ * the files that only stayed because of that rename.
  */
 export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, message: string) =>
   Effect.gen(function* () {
-    const result = yield* git(repo, [
-      "-c",
-      "merge.directoryRenames=true",
-      "merge-tree",
-      "--write-tree",
-      "--no-messages",
-      "-z",
-      "-X",
-      "ours",
-      ours,
-      theirs,
-    ])
+    const result = yield* mergeTree(repo, true, ["-X", "ours"], ours, theirs)
     const [tree, ...entries] = result.stdout.split("\0")
     if ((result.code !== 0 && result.code !== 1) || tree === undefined || !fullSha.test(tree))
       return yield* new GitError({
         detail: `git merge-tree failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
       })
-    if (result.code === 0) return yield* commitTree(repo, tree, ours, theirs, message)
 
     // What the option cannot settle: a file that only one side still has, or that both renamed. Each
     // entry is "<mode> <object> <stage>\t<path>", and stage 2 is the file as `ours` has it.
@@ -345,7 +354,7 @@ export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, mes
         })
       kept.push(`${mode},${object},${ownPath(path, ours, ours)}`)
     }
-    if (listed.size === 0)
+    if (result.code === 1 && listed.size === 0)
       return yield* new GitError({ detail: "git merge-tree reported a conflict and named no file" })
     const index = withIndex(repo, "reconcile-prefer-index")
     yield* gitOut(index, ["read-tree", tree])
@@ -353,7 +362,20 @@ export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, mes
     for (const path of listed) yield* gitOut(index, ["update-index", "--force-remove", "--", path])
     for (const entry of kept)
       yield* gitOut(index, ["update-index", "--add", "--replace", "--cacheinfo", entry])
-    return yield* commitTree(repo, yield* gitOut(index, ["write-tree"]), ours, theirs, message)
+
+    const settled = yield* gitOut(index, ["write-tree"])
+    const base = yield* gitOut(repo, ["merge-base", ours, theirs])
+    const changed = new Set(yield* pathsOf(repo, ["--no-renames", "--diff-filter=AMT", base, ours]))
+    const lost = yield* pathsOf(repo, ["--find-renames", "--diff-filter=D", ours, settled])
+    const restored = lost.filter((path) => changed.has(path))
+    for (const path of restored) {
+      const listing = ["--literal-pathspecs", "ls-tree", "-z", ours, "--", path]
+      const [mode, , object] = (yield* gitOut(repo, listing)).split(/[ \t]/)
+      const entry = `${mode},${object},${path}`
+      yield* gitOut(index, ["update-index", "--add", "--replace", "--cacheinfo", entry])
+    }
+    const final = yield* gitOut(index, ["write-tree"])
+    return { commit: yield* commitTree(repo, final, ours, theirs, message), restored }
   })
 
 /**
@@ -379,7 +401,10 @@ export const checkOutIn = (repo: GitRepo, dir: string, commit: string, other: st
     yield* gitOut(files, ["checkout", "--quiet", "--detach", commit])
   })
 
-/** The commit `commit` with the files of `dir`, which `checkOutIn` filled, in place of its own. */
+/**
+ * The commit `commit` with the files of `dir`, which `checkOutIn` filled, in place of its own.
+ * Submodules stay as they are in `commit`.
+ */
 export const commitFilesOf = (repo: GitRepo, dir: string, commit: string) =>
   Effect.gen(function* () {
     const index = withIndex(repo, "reconcile-files-index")
@@ -388,20 +413,13 @@ export const commitFilesOf = (repo: GitRepo, dir: string, commit: string) =>
       dir,
       env: { ...index.env, GIT_DIR: join(repo.dir, ".git"), GIT_WORK_TREE: dir },
     }
-    // Not `git add`: in a submodule it starts `git status`, which can run a program that the
+    // Not in a submodule: there `git add` starts `git status`, which can run a program that the
     // submodule's own configuration names.
-    const list = ["ls-files", "-z", "--modified", "--deleted", "--others", "--exclude-standard"]
-    const changed = yield* git(files, list)
-    if (changed.code !== 0)
-      return yield* new GitError({
-        detail: `git ls-files failed (${changed.code}): ${changed.stderr.trim().slice(-400)}`,
-      })
-    const update = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
-    const updated = yield* run(files.dir, files.env, update, changed.bytes)
-    if (updated.code !== 0)
-      return yield* new GitError({
-        detail: `git update-index failed (${updated.code}): ${updated.stderr.trim().slice(-400)}`,
-      })
+    const submodules = (yield* gitOut(index, ["ls-files", "--stage", "-z"]))
+      .split("\0")
+      .filter((entry) => entry.startsWith("160000 "))
+      .map((entry) => `:(exclude,literal)${entry.slice(entry.indexOf("\t") + 1)}`)
+    yield* gitOut(files, ["add", "--all", "--", ".", ...submodules])
     const tree = yield* gitOut(index, ["write-tree"])
     const [first, second] = yield* parentsOf(repo, commit)
     if (first === undefined || second === undefined)

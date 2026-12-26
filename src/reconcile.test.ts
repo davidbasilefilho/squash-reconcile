@@ -692,6 +692,30 @@ describe("a stabilization branch into dev", () => {
       kept: "`x`",
     },
     {
+      name: "a file dev changed, renamed to one dev added",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", x: "mine\n" },
+      files: { a: "a\n1\n2\n3\ndev", x: "mine", y: "y" },
+      kept: "`a`, `x`",
+    },
+    {
+      name: "a file dev changed, renamed to a folder dev added",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", "x/f": "mine\n" },
+      files: { a: "a\n1\n2\n3\ndev", "x/f": "mine", y: "y" },
+      kept: "`a`, `x`",
+    },
+    {
+      name: "a file in a folder dev split",
+      base: { "lib/a": "a\n1\n2\n", "lib/b": "b\n1\n2\n" },
+      next: { "lib/fix": "fix\n" },
+      dev: { "lib/a": null, "lib/b": null, "p/a": "a\n1\n2\n", "q/b": "b\n1\n2\n" },
+      files: { "lib/fix": "fix", "p/a": "a\n1\n2", "q/b": "b\n1\n2" },
+      kept: undefined,
+    },
+    {
       name: "a file in a folder dev renamed",
       base: { "lib/a": "a\n1\n2\n", "lib/b": "b\n1\n2\n" },
       next: { "lib/fix": "fix\n" },
@@ -742,16 +766,17 @@ describe("a stabilization branch into dev", () => {
       `git clone -q "${box.remote}" sub`,
       `git -C sub checkout -q ${recorded}`,
       `git -C sub config core.fsmonitor "${program}"`,
-      "echo built > built.txt; rm c.txt; echo new > new.txt",
+      "echo built > built.txt; rm c.txt; mkdir c.txt; echo new > c.txt/new",
     ].join("\n")
 
     await succeeds(reconcileStabilizationIntoIntegration(context({ afterMerge })))
 
     expect(await Bun.file(ran).exists()).toBe(false)
     expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe(
-      ".gitattributes\na.txt\nb.txt\nbuilt.txt\nnew.txt\nsub",
+      ".gitattributes\na.txt\nb.txt\nbuilt.txt\nc.txt\nsub",
     )
     expect(await show(box, "built.txt")).toBe("built")
+    expect(await show(box, "c.txt/new")).toBe("new")
   })
 
   /** What makes a commit of `next` one that nobody reviewed, or a promotion that is not dev's. */
