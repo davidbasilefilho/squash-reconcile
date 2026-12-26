@@ -57,7 +57,7 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 ```
 
-Replace `<full commit SHA>` with the commit of the [release](https://github.com/davidbasilefilho/squash-reconcile/releases) you want. The [setup guide](docs/setup.md) shows where each setting is, and how to use other branch names or skip branches.
+Replace `<full commit SHA>` with the commit of the [release](https://github.com/davidbasilefilho/squash-reconcile/releases) you want. The [setup guide](docs/setup.md) shows where each setting is, and how to use other branch names, skip branches or add a third branch such as `next`.
 
 ### With your agent
 

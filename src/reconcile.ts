@@ -1,12 +1,15 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { isAbsolute, join } from "node:path"
+import { dirname, isAbsolute, join } from "node:path"
 
+import { $ } from "bun"
 import { Console, Data, Effect, Option } from "effect"
 
 import {
   authHeaderSecret,
   botIdentity,
+  checkOutIn,
+  commitFilesOf,
   fetchBranch,
   fetchBranches,
   git,
@@ -17,6 +20,7 @@ import {
   isAncestor,
   merge,
   mergeOurs,
+  mergePreferOurs,
   parentsOf,
   push,
   treeOf,
@@ -51,12 +55,15 @@ export const setupDocs =
   "https://github.com/davidbasilefilho/squash-reconcile/blob/main/docs/setup.md"
 
 /**
- * The two long-lived branches. Pull requests squash into `integration`, and `integration` squashes
- * into `release` through a release pull request.
+ * The long-lived branches. Pull requests squash into `integration`, and `integration` squashes into
+ * `release` through a release pull request. With `stabilization`, `integration` first squashes into
+ * that branch, which takes the last fixes of a version while `integration` moves on to the next
+ * one, and the release comes from there.
  */
 export interface Branches {
   readonly release: string
   readonly integration: string
+  readonly stabilization?: string
 }
 
 /** What a reconciliation needs: the clone, GitHub, the branches and the link back to the run. */
@@ -67,6 +74,12 @@ export interface Context {
   readonly branches: Branches
   /** Glob patterns of pull request branches that are never updated, matched with `Bun.Glob`. */
   readonly skip: ReadonlyArray<string>
+  /**
+   * The command that finishes a merge of the stabilization branch into the integration branch: it
+   * runs in the merged files, what it changes becomes part of the merge, and its failure keeps the
+   * merge from being pushed.
+   */
+  readonly afterMerge?: string
   readonly runUrl?: string
   /**
    * Runs once per push attempt, after the reconcile commit exists and before the push, which is
@@ -134,27 +147,32 @@ export const isPlainBranch = (name: string): boolean =>
   !/[/.]$|\.lock$/.test(name) &&
   name !== "HEAD"
 
-// --- release into integration ---------------------------------------------------------------
+// --- release into the branch it came from ---------------------------------------------------
 
 /** What `reconcileReleaseIntoIntegration` did. */
 export type ReleaseOutcome =
   | { readonly _tag: "AlreadyReconciled" }
   | { readonly _tag: "Reconciled"; readonly merge: string }
 
-/** How many times the merge is built again on an integration branch that moved before the push. */
+/** How many times a merge is built again on a branch that moved before the push. */
 const pushAttempts = 3
 
-/** The one merged integration-to-release pull request whose result is the release branch's head. */
+/** The branches a release can come from: the stabilization branch, when there is one, comes first. */
+const releaseSources = ({ integration, stabilization }: Branches) =>
+  stabilization === undefined ? [integration] : [stabilization, integration]
+
+/** The one merged release pull request whose result is the release branch's head. */
 const releasePull = (ctx: Context, head: string) =>
   Effect.gen(function* () {
-    const { release, integration } = ctx.branches
+    const { release } = ctx.branches
+    const sources = releaseSources(ctx.branches)
     const pulls = yield* ctx.api.commitPulls(head)
     const releases = pulls.filter(
       (pull) =>
         pull.merged_at !== null &&
         pull.merge_commit_sha === head &&
         pull.base.ref === release &&
-        pull.head.ref === integration &&
+        sources.includes(pull.head.ref) &&
         pull.head.repo !== null &&
         pull.head.repo.id === pull.base.repo?.id &&
         fullSha.test(pull.head.sha),
@@ -162,7 +180,7 @@ const releasePull = (ctx: Context, head: string) =>
     const [found] = releases
     if (releases.length !== 1 || found === undefined)
       return yield* fail(
-        `${release} ${head} is not the merge of exactly one pull request from ${integration}; it needs a person, not an automatic reconcile`,
+        `${release} ${head} is not the merge of exactly one pull request from ${sources.join(" or ")}; it needs a person, not an automatic reconcile`,
       )
     return found
   })
@@ -177,20 +195,29 @@ const releasePull = (ctx: Context, head: string) =>
  * first, in either direction, the push is refused and the merge is built again on the new head. It
  * is idempotent and driven by the current heads, not by the event: a run that finds the release
  * branch already in the integration branch does nothing.
+ *
+ * A release that came from the stabilization branch is merged there in the same way, and reaches
+ * the integration branch with the rest of that branch (`reconcileStabilizationIntoIntegration`).
  */
 export const reconcileReleaseIntoIntegration = (base: Context) =>
   Effect.gen(function* () {
     const repo = base.repo
-    const { release, integration } = base.branches
-    const ctx = yield* withHeads(base, [release, integration])
+    const { release } = base.branches
+    const sources = releaseSources(base.branches)
+    const ctx = yield* withHeads(base, [release, ...sources])
     const head = yield* needBranch(ctx, release)
-    let target = yield* needBranch(ctx, integration)
-    if (yield* isAncestor(repo, head, target)) {
-      yield* Console.log(`${release} ${head} is already an ancestor of ${integration} ${target}`)
+    yield* needBranch(ctx, base.branches.integration)
+    for (const source of sources) {
+      const tip = yield* headOf(ctx, source)
+      if (tip === undefined || !(yield* isAncestor(repo, head, tip))) continue
+      yield* Console.log(`${release} ${head} is already an ancestor of ${source} ${tip}`)
       return { _tag: "AlreadyReconciled" } as const satisfies ReleaseOutcome
     }
 
     const pull = yield* releasePull(ctx, head)
+    // The branch the release came from, which is the integration branch without a stabilization one.
+    const integration = pull.head.ref
+    let target = yield* needBranch(ctx, integration)
     const released = pull.head.sha
     const [releaseTree, releasedTree] = yield* Effect.all([
       treeOf(repo, head),
@@ -257,6 +284,213 @@ export const reconcileReleaseIntoIntegration = (base: Context) =>
     )
   })
 
+// --- stabilization into integration ---------------------------------------------------------
+
+/** What `reconcileStabilizationIntoIntegration` did. `kept` names the pull requests that lost lines. */
+export type StabilizationOutcome =
+  | { readonly _tag: "NoBranch" }
+  | { readonly _tag: "AlreadyReconciled" }
+  | {
+      readonly _tag: "Reconciled"
+      readonly merge: string
+      readonly kept: ReadonlyArray<KeptConflict>
+    }
+
+/** The files where a pull request into the stabilization branch lost to the integration branch. */
+export interface KeptConflict {
+  readonly number: number
+  readonly files: ReadonlyArray<string>
+}
+
+/**
+ * Merges one first-parent commit of the stabilization branch into `tip`. The squash of the
+ * integration branch and a merge that changed nothing hold only what the integration branch already
+ * has, so its files stay. The squash of any other pull request brings its change, except where both
+ * changed the same lines: there the integration branch stays. Anything else fails, because a commit
+ * that no pull request made was reviewed by nobody.
+ */
+const bringCommit = (
+  ctx: Context,
+  stabilization: string,
+  target: string,
+  tip: string,
+  commit: string,
+) =>
+  Effect.gen(function* () {
+    const repo = ctx.repo
+    const { integration } = ctx.branches
+    const title = `chore: reconcile ${stabilization} into ${integration}`
+    const [parent, ...others] = yield* parentsOf(repo, commit)
+    if (parent === undefined || others.length > 1)
+      return yield* fail(`${stabilization} holds ${commit}, which is neither a squash nor a merge`)
+    const tree = yield* treeOf(repo, commit)
+    if (others.length === 1) {
+      if (tree !== (yield* treeOf(repo, parent)))
+        return yield* fail(`${stabilization} holds ${commit}, a merge that changes files`)
+      return { tip: yield* mergeOurs(repo, tip, commit, title), brought: undefined }
+    }
+
+    const pull = (yield* ctx.api.commitPulls(commit)).find(
+      (entry) =>
+        entry.merged_at !== null &&
+        entry.merge_commit_sha === commit &&
+        entry.base.ref === stabilization &&
+        fullSha.test(entry.head.sha),
+    )
+    if (pull === undefined)
+      return yield* fail(
+        `${stabilization} holds ${commit}, which is not the squash of a pull request into it; it needs a person`,
+      )
+    const message = `${title} (#${pull.number})`
+    if (pull.head.ref === integration && pull.head.repo?.id === pull.base.repo?.id) {
+      if (!(yield* isAncestor(repo, pull.head.sha, target)))
+        return yield* fail(
+          `The ${integration} head ${pull.head.sha} that #${pull.number} squashed is not part of ${integration}'s history`,
+        )
+      if (tree !== (yield* treeOf(repo, pull.head.sha)))
+        return yield* fail(
+          `${commit} differs from the ${integration} head ${pull.head.sha} that #${pull.number} squashed; it needs a person`,
+        )
+      return { tip: yield* mergeOurs(repo, tip, commit, message), brought: undefined }
+    }
+    const merged = yield* merge(repo, tip, commit, message)
+    return merged._tag === "Merged"
+      ? { tip: merged.commit, brought: { number: pull.number, files: [] } }
+      : {
+          tip: yield* mergePreferOurs(repo, tip, commit, message),
+          brought: { number: pull.number, files: merged.files },
+        }
+  })
+
+/**
+ * Runs the after-merge command on the files of `merged` and returns the merge with what the command
+ * changed. The command runs in a folder of its own, without the token or the Git credential, and
+ * finds the integration branch's commit in `RECONCILE_INTEGRATION_COMMIT`.
+ */
+const finishMerge = (ctx: Context, command: string, merged: string, target: string) =>
+  Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: () => mkdtemp(join(dirname(ctx.repo.dir), "squash-reconcile-files-")),
+      catch: () => new GitError({ detail: "Cannot create a folder for the after-merge command" }),
+    }),
+    (dir) =>
+      Effect.gen(function* () {
+        yield* checkOutIn(ctx.repo, dir, merged, target)
+        const env = Object.fromEntries(
+          Object.entries(process.env).filter(([name]) => !name.startsWith("RECONCILE_")),
+        )
+        const result = yield* Effect.tryPromise({
+          try: () =>
+            $`bash -eo pipefail -c ${command}`
+              .cwd(dir)
+              .env({ ...env, RECONCILE_INTEGRATION_COMMIT: target })
+              .quiet()
+              .nothrow(),
+          catch: () => new ReconcileError({ detail: "Cannot run the after-merge command" }),
+        })
+        if (result.exitCode !== 0) {
+          const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim()
+          return yield* fail(
+            `the after-merge command failed (${result.exitCode}) on the merged files, so nothing was pushed: ${output.slice(-600)}`,
+          )
+        }
+        return yield* commitFilesOf(ctx.repo, dir, merged)
+      }),
+    removeFolder,
+  )
+
+/** The files of `files` that are the same in both commits. */
+const sameFiles = (repo: GitRepo, one: string, other: string, files: ReadonlyArray<string>) =>
+  gitOut(repo, ["diff", "--name-only", "--no-renames", "-z", one, other]).pipe(
+    Effect.map((output) => {
+      const changed = new Set(output.split("\0"))
+      return files.filter((file) => !changed.has(file))
+    }),
+  )
+
+/** The comment on a pull request whose change met other changes on the integration branch. */
+const keptComment = (ctx: Context, change: KeptConflict) => {
+  const { integration } = ctx.branches
+  return [
+    `### This is in \`${integration}\` too, except for some lines`,
+    "",
+    `\`${integration}\` had changed the same parts of **${countOf(change.files.length, "file")}**, and kept its own version there.`,
+    "",
+    ...listByFolder(change.files),
+    "",
+    `**Check** that what this pull request fixes is also fixed in \`${integration}\`. If it is not, bring the change there with a pull request.`,
+    "",
+    footer(ctx),
+  ].join("\n")
+}
+
+/**
+ * Brings what the stabilization branch gained into the integration branch, one pull request at a
+ * time, so the version in development has every fix of the one being closed. Where both changed the
+ * same lines the integration branch stays, and the pull request gets a comment that names the
+ * files. The after-merge command then finishes the files. The push has the same lease as every
+ * other, and an integration branch that moved is decided again.
+ */
+export const reconcileStabilizationIntoIntegration = (base: Context) =>
+  Effect.gen(function* () {
+    const { integration, stabilization } = base.branches
+    if (stabilization === undefined) return { _tag: "NoBranch" } as const
+    const repo = base.repo
+    const ctx = yield* withHeads(base, [stabilization, integration])
+    for (let attempt = 1; attempt <= pushAttempts; attempt++) {
+      const head = yield* headOf(ctx, stabilization)
+      if (head === undefined) return { _tag: "NoBranch" } as const satisfies StabilizationOutcome
+      const target = yield* needBranch(ctx, integration)
+      if (yield* isAncestor(repo, head, target)) {
+        yield* Console.log(`${stabilization} ${head} is already an ancestor of ${integration}`)
+        return { _tag: "AlreadyReconciled" } as const satisfies StabilizationOutcome
+      }
+
+      const range = `${target}..${head}`
+      const commits = yield* gitOut(repo, ["rev-list", "--first-parent", "--reverse", range])
+      const brought: KeptConflict[] = []
+      let tip = target
+      for (const commit of commits.split("\n")) {
+        const step = yield* bringCommit(ctx, stabilization, target, tip, commit)
+        tip = step.tip
+        if (step.brought !== undefined) brought.push(step.brought)
+      }
+      if (brought.length === 0 && (yield* treeOf(repo, tip)) !== (yield* treeOf(repo, target)))
+        return yield* fail(`The history of ${stabilization} changed ${integration}'s files`)
+
+      const merged = tip
+      if (brought.length > 0 && ctx.afterMerge !== undefined)
+        tip = yield* finishMerge(ctx, ctx.afterMerge, merged, target)
+      const kept: KeptConflict[] = []
+      for (const change of brought) {
+        // A file the command wrote again, such as a build, no longer holds either side's version.
+        const files = yield* sameFiles(repo, merged, tip, change.files)
+        if (files.length > 0) kept.push({ number: change.number, files })
+      }
+      if (ctx.beforePush !== undefined) yield* ctx.beforePush
+
+      const pushed = yield* push(repo, tip, integration, target)
+      if (pushed._tag === "Pushed") {
+        ctx.heads.set(integration, tip)
+        yield* Console.log(`Pushed ${tip}: ${stabilization} is now an ancestor of ${integration}`)
+        for (const change of kept) yield* ctx.api.comment(change.number, keptComment(ctx, change))
+        return { _tag: "Reconciled", merge: tip, kept } as const satisfies StabilizationOutcome
+      }
+      if (pushed._tag === "Protected")
+        return yield* fail(
+          `GitHub refused the push to ${integration}: ${pushed.detail}. The GitHub App must be an always bypass actor on the ${integration} ruleset (${setupDocs})`,
+        )
+      if (pushed._tag === "Refused")
+        return yield* fail(`Could not push to ${integration}: ${pushed.detail}`)
+      yield* Console.log(`Attempt ${attempt}: ${integration} moved before the push; deciding again`)
+      ctx.heads.delete(integration)
+      ctx.heads.delete(stabilization)
+    }
+    return yield* fail(
+      `${integration} kept moving; ${stabilization} is not in it after ${pushAttempts} attempts`,
+    )
+  })
+
 // --- integration into open pull requests ----------------------------------------------------
 
 /** What happened to one open pull request. */
@@ -280,15 +514,15 @@ export interface PullOutcome {
  * integration branch whose branch may be updated.
  */
 const ineligible = (ctx: Context, pull: Pull): string | undefined => {
-  const { release, integration } = ctx.branches
+  const { release, integration, stabilization } = ctx.branches
   const branch = pull.head.ref
   if (pull.state !== "open" || pull.base.ref !== integration)
     return `not an open pull request into ${integration}`
   if (pull.head.repo === null || pull.head.repo.id !== pull.base.repo?.id)
     return "its branch is not in this repository"
   if (!isPlainBranch(branch)) return "its branch name is not a plain branch name"
-  if (branch === release || branch === integration)
-    return "its branch is one of the two long-lived branches"
+  if (branch === release || branch === integration || branch === stabilization)
+    return "its branch is one of the long-lived branches"
   if (ctx.skip.some((pattern) => new Bun.Glob(pattern).match(branch)))
     return "its branch matches skip-branches"
   return undefined
@@ -605,36 +839,43 @@ export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyAr
 // --- a push to the integration branch -------------------------------------------------------
 
 /**
- * After a push to the integration branch: first makes the release branch an ancestor of it when it
- * is not (the same `reconcileReleaseIntoIntegration`, with every guard), then brings the open pull
- * requests up to date. A rerun on the release branch repeats that run's own workflow and action
- * version; healing here lets the next push to the integration branch restore ancestry with a fixed
- * one. Both steps run even when the first fails, and the run fails if either did.
+ * After a push to the integration or the stabilization branch: first makes the release branch an
+ * ancestor of the one it came from when it is not (the same `reconcileReleaseIntoIntegration`, with
+ * every guard), then brings the stabilization branch into the integration branch, then brings the
+ * open pull requests up to date. A rerun on the release branch repeats that run's own workflow and
+ * action version; healing here lets the next push to the integration branch restore ancestry with a
+ * fixed one. Every step runs even when an earlier one fails, and the run fails if any did.
  */
 export const reconcileIntegration = (ctx: Context) =>
   Effect.gen(function* () {
-    const { release, integration } = ctx.branches
+    const { release, integration, stabilization } = ctx.branches
     const settle = <A>(step: Effect.Effect<A, Failure>) =>
       step.pipe(
         Effect.as(undefined),
         Effect.catch((error: Failure) => Effect.succeed(error.message)),
       )
-    // The open pull requests are listed first, so one fetch brings every branch both steps read.
+    // The open pull requests are listed first, so one fetch brings every branch the steps read.
     // When listing or fetching fails here, each step reads for itself and reports the failure.
     const listed = Option.getOrUndefined(yield* ctx.api.openPulls(integration).pipe(Effect.option))
     const shared = yield* withHeads(ctx, [
       release,
-      integration,
+      ...releaseSources(ctx.branches),
       ...(listed ?? [])
         .filter((pull) => ineligible(ctx, pull) === undefined)
         .map((pull) => pull.head.ref),
     ]).pipe(Effect.orElseSucceed(() => ctx))
     const releaseFailure = yield* settle(reconcileReleaseIntoIntegration(shared))
+    const stabilizationFailure = yield* settle(reconcileStabilizationIntoIntegration(shared))
     const pullsFailure = yield* settle(reconcileIntegrationIntoPulls(shared, listed))
     const failures = [
       ...(releaseFailure === undefined
         ? []
-        : [`${release} is not an ancestor of ${integration}: ${releaseFailure}`]),
+        : [
+            `${release} is not an ancestor of ${releaseSources(ctx.branches).join(" or ")}: ${releaseFailure}`,
+          ]),
+      ...(stabilizationFailure === undefined
+        ? []
+        : [`${stabilization} is not an ancestor of ${integration}: ${stabilizationFailure}`]),
       ...(pullsFailure === undefined ? [] : [pullsFailure]),
     ]
     if (failures.length > 0) return yield* fail(failures.join("; "))
@@ -674,7 +915,10 @@ export const withClone = <A, E, R>(
     (repo) => removeFolder(repo.dir),
   )
 
-/** Which reconciliation a run does: the one for a push to the release or the integration branch. */
+/**
+ * Which reconciliation a run does: the one for a push to the release branch, or the one for a push
+ * to the integration branch, which a push to the stabilization branch needs too.
+ */
 export type Mode = "release" | "integration"
 
 /** Runs the reconciliation for `mode` in a new clone under `tempRoot` (see `withClone`). */
@@ -711,6 +955,7 @@ export interface Inputs {
   readonly mode: Mode
   readonly branches: Branches
   readonly skip: ReadonlyArray<string>
+  readonly afterMerge?: string
   readonly token: string
   readonly repository: string
   readonly runUrl?: string
@@ -720,9 +965,10 @@ export interface Inputs {
 /**
  * Reads and checks the inputs from the environment the action sets: `RECONCILE_TOKEN` (the GitHub
  * App installation token), `RECONCILE_RELEASE_BRANCH` and `RECONCILE_INTEGRATION_BRANCH` (default
- * `main` and `dev`), `RECONCILE_SKIP_BRANCHES` (one glob per line), `GITHUB_REF` (the pushed
- * branch, which picks the mode), `GITHUB_REPOSITORY`, and optionally `GITHUB_SERVER_URL` and
- * `GITHUB_RUN_ID` for the link in comments and `RUNNER_TEMP` for the folder of the clone.
+ * `main` and `dev`), `RECONCILE_STABILIZATION_BRANCH` and `RECONCILE_AFTER_MERGE` (default none),
+ * `RECONCILE_SKIP_BRANCHES` (one glob per line), `GITHUB_REF` (the pushed branch, which picks the
+ * mode), `GITHUB_REPOSITORY`, and optionally `GITHUB_SERVER_URL` and `GITHUB_RUN_ID` for the link
+ * in comments and `RUNNER_TEMP` for the folder of the clone.
  */
 export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
@@ -733,13 +979,26 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     }
     const release = input("RECONCILE_RELEASE_BRANCH", "main")
     const integration = input("RECONCILE_INTEGRATION_BRANCH", "dev")
+    const stabilization = input("RECONCILE_STABILIZATION_BRANCH", "") || undefined
     for (const [name, value] of [
       ["release-branch", release],
       ["integration-branch", integration],
+      ["stabilization-branch", stabilization],
     ] as const)
-      if (!isPlainBranch(value)) return yield* usage(`${name} is not a plain branch name`)
+      if (value !== undefined && !isPlainBranch(value))
+        return yield* usage(`${name} is not a plain branch name`)
     if (release === integration)
       return yield* usage("release-branch and integration-branch must differ")
+    if (stabilization === release || stabilization === integration)
+      return yield* usage("stabilization-branch must differ from the other two branches")
+    const branches: Branches = {
+      release,
+      integration,
+      ...(stabilization === undefined ? {} : { stabilization }),
+    }
+    const afterMerge = input("RECONCILE_AFTER_MERGE", "") || undefined
+    if (afterMerge !== undefined && stabilization === undefined)
+      return yield* usage("after-merge needs a stabilization-branch: no other merge changes files")
 
     const skip = (env["RECONCILE_SKIP_BRANCHES"] ?? "")
       .split("\n")
@@ -754,12 +1013,12 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     const mode: Mode | undefined =
       ref === `refs/heads/${release}`
         ? "release"
-        : ref === `refs/heads/${integration}`
+        : ref === `refs/heads/${integration}` || ref === `refs/heads/${stabilization}`
           ? "integration"
           : undefined
     if (mode === undefined)
       return yield* usage(
-        `The run is for ${ref || "no ref"}, not a push to ${release} or ${integration}; run the action on pushes to those two branches only`,
+        `The run is for ${ref || "no ref"}, not a push to ${[release, ...releaseSources(branches)].join(" or ")}; run the action on pushes to those ${stabilization === undefined ? "two" : "three"} branches only`,
       )
 
     const token = env["RECONCILE_TOKEN"] ?? ""
@@ -783,7 +1042,7 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     // that a ruleset or branch protection guards.
     if (env["GITHUB_REF_PROTECTED"] === "false")
       return yield* usage(
-        `${ref.slice("refs/heads/".length)} is not a protected branch; protect both branches before running the reconcile (${setupDocs})`,
+        `${ref.slice("refs/heads/".length)} is not a protected branch; protect every long-lived branch before running the reconcile (${setupDocs})`,
       )
     // GitHub sets RUNNER_TEMP to a folder of the job; a person running the script by hand gets the
     // system's temporary folder.
@@ -795,8 +1054,9 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       : undefined
     return {
       mode,
-      branches: { release, integration },
+      branches,
       skip,
+      ...(afterMerge === undefined ? {} : { afterMerge }),
       token,
       repository,
       tempRoot,
@@ -829,6 +1089,7 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
         api: makeGitHub({ repository: inputs.repository, token: inputs.token }),
         branches: inputs.branches,
         skip: inputs.skip,
+        ...(inputs.afterMerge === undefined ? {} : { afterMerge: inputs.afterMerge }),
         ...(inputs.runUrl === undefined ? {} : { runUrl: inputs.runUrl }),
       },
       gitAccess(inputs.token),

@@ -1,6 +1,6 @@
 {
   "name": "squash-reconcile",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "A GitHub Action that keeps a squash-only release branch, its integration branch and the open pull requests free of the conflicts squash merges cause.",
   "license": "Apache-2.0",

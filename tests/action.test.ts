@@ -24,7 +24,14 @@ const reconcile = steps.find((step) => step.name === "Reconcile")
 test("the action is composite, with the inputs the docs describe", () => {
   expect(action.runs.using).toBe("composite")
   expect(Object.keys(action.inputs).sort()).toEqual(
-    ["integration-branch", "release-branch", "skip-branches", "token"].sort(),
+    [
+      "after-merge",
+      "integration-branch",
+      "release-branch",
+      "skip-branches",
+      "stabilization-branch",
+      "token",
+    ].sort(),
   )
 })
 
@@ -49,6 +56,8 @@ test("only the reconcile step receives the token, under the names the program re
     RECONCILE_TOKEN: "${{ inputs.token }}",
     RECONCILE_RELEASE_BRANCH: "${{ inputs.release-branch }}",
     RECONCILE_INTEGRATION_BRANCH: "${{ inputs.integration-branch }}",
+    RECONCILE_STABILIZATION_BRANCH: "${{ inputs.stabilization-branch }}",
+    RECONCILE_AFTER_MERGE: "${{ inputs.after-merge }}",
     RECONCILE_SKIP_BRANCHES: "${{ inputs.skip-branches }}",
   })
   for (const step of steps.filter((other) => other !== reconcile))

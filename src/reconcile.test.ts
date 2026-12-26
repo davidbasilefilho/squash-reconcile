@@ -27,6 +27,7 @@ import {
   reconcileIntegrationIntoPulls,
   reconcileIn,
   reconcileReleaseIntoIntegration,
+  reconcileStabilizationIntoIntegration,
 } from "./reconcile.ts"
 
 const identity = { name: "Fixture", email: "fixture@example.com" }
@@ -548,6 +549,158 @@ const prBranch = async (
   await g(box.seed, "checkout", "-q", "dev")
   return tip
 }
+
+describe("a stabilization branch into dev", () => {
+  const branches = { release: "main", integration: "dev", stabilization: "next" }
+
+  /** `next` and `dev` start from the same commit; then `next` gains squashes and `dev` a commit. */
+  const split = async (
+    next: ReadonlyArray<{ number: number; files: Record<string, string> }>,
+    dev: Record<string, string>,
+  ) => {
+    const box = await sandbox()
+    await commit(box.seed, { "a.txt": "1\n", "built.txt": "1\n" }, "chore: base")
+    await g(box.seed, "branch", "dev")
+    await g(box.seed, "checkout", "-q", "-b", "next")
+    const { api, state } = fakeGitHub(box)
+    for (const { number, files } of next) {
+      const sha = await commit(box.seed, files, `fix: ${number}`)
+      state.commitPulls.set(sha, [
+        pullOf({ number, head: `fix-${number}`, headSha: sha, base: "next", mergeSha: sha }),
+      ])
+    }
+    await g(box.seed, "checkout", "-q", "dev")
+    await commit(box.seed, dev, "feat: next version")
+    await publish(box)
+    const context = (overrides: Partial<Context> = {}) =>
+      contextFor(box, api, { branches, ...overrides })
+    return { box, api, state, context }
+  }
+  const show = (box: Sandbox, file: string) => g(box.remote, "show", `dev:${file}`)
+
+  test("brings each change, keeps dev's lines where both changed, finishes with the command and says what was kept", async () => {
+    const { box, state, context } = await split(
+      [
+        { number: 5, files: { "b.txt": "b\n" } },
+        { number: 6, files: { "a.txt": "next\n", "built.txt": "next\n" } },
+      ],
+      { "a.txt": "dev\n", "built.txt": "dev\n", "c.txt": "c\n" },
+    )
+    const before = await remoteSha(box, "dev")
+    process.env["RECONCILE_TOKEN"] = "secret-token"
+    const afterMerge = [
+      'echo "token=${RECONCILE_TOKEN:-none}" > built.txt',
+      'git show "$RECONCILE_INTEGRATION_COMMIT:a.txt" >> built.txt',
+      "git remote >> built.txt",
+    ].join("\n")
+    const outcome = await succeeds(
+      reconcileStabilizationIntoIntegration(context({ afterMerge })),
+    ).finally(() => delete process.env["RECONCILE_TOKEN"])
+
+    expect(outcome).toMatchObject({ kept: [{ number: 6, files: ["a.txt"] }] })
+    expect(await show(box, "a.txt")).toBe("dev")
+    expect(await show(box, "b.txt")).toBe("b")
+    expect(await show(box, "c.txt")).toBe("c")
+    // The command saw dev's commit, no token and no remote.
+    expect(await show(box, "built.txt")).toBe("token=none\ndev")
+    expect(await remoteIsAncestor(box, before, "dev")).toBe(true)
+    expect(await remoteIsAncestor(box, await remoteSha(box, "next"), "dev")).toBe(true)
+    expect(state.comments.get(5)).toBeUndefined()
+    expect(state.comments.get(6)).toHaveLength(1)
+    expect(state.comments.get(6)?.[0]).toContain("`a.txt`")
+    expect(state.comments.get(6)?.[0]).not.toContain("built.txt")
+
+    const after = await remoteSha(box, "dev")
+    const again = await succeeds(reconcileStabilizationIntoIntegration(context({ afterMerge })))
+    expect(again._tag).toBe("AlreadyReconciled")
+    expect(await remoteSha(box, "dev")).toBe(after)
+    expect((await readdir(box.root)).sort()).toEqual(["remote.git", "runner", "seed"])
+  })
+
+  test("settles a file that one side deleted and the other changed as dev has it", async () => {
+    const { box, context } = await split(
+      [
+        { number: 5, files: { "a.txt": "fixed\n" } },
+        { number: 6, files: { "a.txt": "fixed again\n" } },
+      ],
+      { "built.txt": "2\n" },
+    )
+    await g(box.seed, "rm", "-q", "a.txt")
+    await g(box.seed, "commit", "-q", "-m", "refactor: drop a")
+    await g(box.seed, "push", "-q", "origin", "dev")
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
+
+    expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe("built.txt")
+  })
+
+  test("pushes nothing when the command fails, or when no pull request made the commit", async () => {
+    const { box, state, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    const before = await remoteSha(box, "dev")
+
+    const failing = context({ afterMerge: "echo types are wrong; false; echo not reached" })
+    const message = await failsWith(reconcileStabilizationIntoIntegration(failing))
+    expect(message).toContain("types are wrong")
+    expect(message).not.toContain("not reached")
+
+    state.commitPulls.clear()
+    expect(await failsWith(reconcileStabilizationIntoIntegration(context()))).toContain(
+      "not the squash of a pull request into it",
+    )
+    expect(await remoteSha(box, "dev")).toBe(before)
+  })
+
+  test("merges again on a dev that moved before the push, and keeps the commit that landed", async () => {
+    const { box, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    let moved = ""
+    const beforePush = Effect.promise(async () => {
+      if (moved !== "") return
+      moved = await commit(box.seed, { "d.txt": "d\n" }, "feat: landed meanwhile")
+      await g(box.seed, "push", "-q", "origin", "dev")
+    })
+
+    await succeeds(reconcileStabilizationIntoIntegration(context({ beforePush })))
+
+    expect(await remoteIsAncestor(box, moved, "dev")).toBe(true)
+    expect(await show(box, "b.txt")).toBe("b")
+    expect(await show(box, "d.txt")).toBe("d")
+  })
+
+  test("a whole cycle keeps the branches in step: dev into next, next into main, main back down", async () => {
+    const { box, state, context } = await split([], { "a.txt": "2\n" })
+    const squash = async (from: string, into: string, number: number) => {
+      const head = await remoteSha(box, from)
+      await g(box.seed, "fetch", "-q", "origin")
+      await g(box.seed, "checkout", "-q", "--detach", `origin/${into}`)
+      await g(box.seed, "merge", "--squash", "-q", `origin/${from}`)
+      await g(box.seed, "commit", "-q", "-m", `squash (#${number})`)
+      const sha = await g(box.seed, "rev-parse", "HEAD")
+      await g(box.seed, "push", "-q", "origin", `HEAD:refs/heads/${into}`)
+      state.commitPulls.set(sha, [
+        pullOf({ number, head: from, headSha: head, base: into, mergeSha: sha }),
+      ])
+    }
+    await squash("dev", "next", 20)
+    // dev moves on, on the lines the promotion holds, before the promotion comes back to it.
+    await g(box.seed, "checkout", "-q", "dev")
+    await commit(box.seed, { "a.txt": "3\n" }, "feat: later")
+    await g(box.seed, "push", "-q", "origin", "dev")
+    await squash("next", "main", 21)
+    const devTree = await remoteTree(box, "dev")
+
+    await succeeds(reconcileIntegration(context({ afterMerge: "echo no > file-of-the-command" })))
+
+    expect(await remoteIsAncestor(box, await remoteSha(box, "main"), "next")).toBe(true)
+    expect(await remoteTree(box, "next")).toBe(await remoteTree(box, "main"))
+    expect(await remoteIsAncestor(box, await remoteSha(box, "next"), "dev")).toBe(true)
+    // Nothing new came from next, so no file of dev changed and the command did not run.
+    expect(await remoteTree(box, "dev")).toBe(devTree)
+  })
+})
 
 describe("dev into open pull requests", () => {
   test("merges dev into a branch that holds squashed commits and merges cleanly, and a rerun changes nothing", async () => {
@@ -1275,10 +1428,18 @@ describe("the entry point", () => {
     ["integration", { RECONCILE_INTEGRATION_BRANCH: "a..b" }, "integration-branch"],
     ["integration", { RECONCILE_INTEGRATION_BRANCH: "HEAD" }, "integration-branch"],
     ["both", { RECONCILE_RELEASE_BRANCH: "dev" }, "must differ"],
+    ["stabilization", { RECONCILE_STABILIZATION_BRANCH: "-x" }, "stabilization-branch"],
+    ["stabilization", { RECONCILE_STABILIZATION_BRANCH: "dev" }, "must differ"],
+    ["stabilization", { RECONCILE_AFTER_MERGE: "true" }, "needs a stabilization-branch"],
   ])("rejects an unusable %s branch input", async (_, inputs, expected) => {
     const result = await run({ ...valid, ...inputs })
     expect(result.exitCode).toBe(1)
     expect(result.text).toContain(expected)
+  })
+
+  test("a push to the stabilization branch runs the reconcile of the integration branch", async () => {
+    const env = { ...valid, GITHUB_REF: "refs/heads/next", RECONCILE_STABILIZATION_BRANCH: "next" }
+    expect((await succeeds(readInputs(env))).mode).toBe("integration")
   })
 
   test("rejects too many or too long skip-branches patterns", async () => {

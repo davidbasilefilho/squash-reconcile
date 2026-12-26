@@ -12,11 +12,11 @@ Do the same thing the same way everywhere, so that when two things differ, the d
 
 The action holds a key that can push to a protected branch, so its safety rests on these guards. A change that touches one needs a test that fails without it.
 
-- The merge pushed to the integration branch changes no file.
+- The merge pushed to the integration branch changes no file, unless it brings a pull request from the stabilization branch, which a repository has to turn on.
 - A push only adds commits, and only while the branch is still the commit the merge was made on (the lease).
 - Merges run without a work tree, in a new clone outside the action's folder.
 - Branch names are checked before they reach Git.
-- Only fetch and push receive the token.
+- Only fetch and push receive the token. The after-merge command gets neither the token nor a link to the clone.
 
 ## Code
 

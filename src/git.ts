@@ -1,4 +1,6 @@
 import { devNull } from "node:os"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 
 import { $ } from "bun"
 import { Data, Effect } from "effect"
@@ -267,6 +269,92 @@ export const merge = (repo: GitRepo, ours: string, theirs: string, message: stri
         detail: `git merge-tree failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
       })
     return { _tag: "Merged", commit: yield* commitTree(repo, tree, ours, theirs, message) } as const
+  })
+
+/** The clone with an index of its own, so a tree can be built without the clone's. */
+const withIndex = (repo: GitRepo, name: string): GitRepo => ({
+  ...repo,
+  env: { ...repo.env, GIT_INDEX_FILE: join(repo.dir, ".git", name) },
+})
+
+/**
+ * Merges `theirs` into `ours` like `merge`, but never conflicts: `ours` stays wherever the two
+ * changed the same lines, or one deleted what the other changed. Everything else merges as usual.
+ */
+export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, message: string) =>
+  Effect.gen(function* () {
+    const args = ["merge-tree", "--write-tree", "--no-messages", "-z", "-X", "ours", ours, theirs]
+    const result = yield* git(repo, args)
+    const [tree, ...entries] = result.stdout.split("\0")
+    if ((result.code !== 0 && result.code !== 1) || tree === undefined || !fullSha.test(tree))
+      return yield* new GitError({
+        detail: `git merge-tree failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+      })
+    if (result.code === 0) return yield* commitTree(repo, tree, ours, theirs, message)
+
+    // What the option cannot settle: a file that only one side still has, or that both renamed. Each
+    // entry is "<mode> <object> <stage>\t<path>", and stage 2 is the file as `ours` has it.
+    const kept = new Map<string, string | undefined>()
+    for (const entry of entries) {
+      const [, mode, object, stage, path] =
+        /^(\d+) ([0-9a-f]{40}) ([123])\t(.+)$/s.exec(entry) ?? []
+      if (path === undefined) continue
+      if (stage === "2") kept.set(path, `${mode},${object},${path}`)
+      else if (!kept.has(path)) kept.set(path, undefined)
+    }
+    if (kept.size === 0)
+      return yield* new GitError({ detail: "git merge-tree reported a conflict and named no file" })
+    const index = withIndex(repo, "reconcile-prefer-index")
+    yield* gitOut(index, ["read-tree", tree])
+    for (const [path, entry] of kept)
+      yield* gitOut(
+        index,
+        entry === undefined
+          ? ["update-index", "--force-remove", "--", path]
+          : ["update-index", "--add", "--replace", "--cacheinfo", entry],
+      )
+    return yield* commitTree(repo, yield* gitOut(index, ["write-tree"]), ours, theirs, message)
+  })
+
+/**
+ * Checks `commit` out in `dir`, an empty folder, as a repository of its own that also holds
+ * `other`. It does not know the clone, so a program that runs there cannot reach the clone's
+ * configuration, which `git push` reads together with the credential.
+ */
+export const checkOutIn = (repo: GitRepo, dir: string, commit: string, other: string) =>
+  Effect.gen(function* () {
+    const files: GitRepo = { dir, env: repo.env }
+    const source = pathToFileURL(repo.dir).href
+    yield* gitOut(files, ["init", "--quiet"])
+    yield* gitOut(files, [
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-write-fetch-head",
+      "--depth=1",
+      source,
+      commit,
+      other,
+    ])
+    yield* gitOut(files, ["checkout", "--quiet", "--detach", commit])
+  })
+
+/** The commit `commit` with the files of `dir`, which `checkOutIn` filled, in place of its own. */
+export const commitFilesOf = (repo: GitRepo, dir: string, commit: string) =>
+  Effect.gen(function* () {
+    const index = withIndex(repo, "reconcile-files-index")
+    yield* gitOut(index, ["read-tree", commit])
+    const files: GitRepo = {
+      dir,
+      env: { ...index.env, GIT_DIR: join(repo.dir, ".git"), GIT_WORK_TREE: dir },
+    }
+    yield* gitOut(files, ["add", "--all"])
+    const tree = yield* gitOut(index, ["write-tree"])
+    const [first, second] = yield* parentsOf(repo, commit)
+    if (first === undefined || second === undefined)
+      return yield* new GitError({ detail: `${commit} is not a merge` })
+    const message = yield* gitOut(repo, ["log", "-1", "--format=%B", commit])
+    return yield* commitTree(repo, tree, first, second, message)
   })
 
 /** A merge commit of `ours` and `theirs`, in that order, that keeps `ours`' tree: `-s ours`. */
