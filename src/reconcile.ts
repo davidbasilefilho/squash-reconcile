@@ -265,6 +265,7 @@ export interface PullOutcome {
   readonly branch: string
   readonly result:
     | "up-to-date"
+    | "mergeable"
     | "merged"
     | "ours"
     | "conflict"
@@ -336,6 +337,32 @@ const squashOnlyConflict = (
         return `${commit} is not the exact squash of #${squashed.number}`
     }
     return undefined
+  })
+
+/**
+ * Whether `tip` holds the commits of a pull request that the integration branch has since gained as
+ * a squash. Until the integration branch is merged into such a branch, its pull request lists the
+ * squashed changes as its own.
+ */
+const holdsSquashedWork = (
+  ctx: Context,
+  tip: string,
+  target: string,
+  merged: ReadonlyArray<Pull>,
+) =>
+  Effect.gen(function* () {
+    const gained = new Set(
+      (yield* gitOut(ctx.repo, ["rev-list", "--first-parent", `${tip}..${target}`])).split("\n"),
+    )
+    for (const pull of merged)
+      if (
+        pull.merge_commit_sha !== null &&
+        gained.has(pull.merge_commit_sha) &&
+        fullSha.test(pull.head.sha) &&
+        (yield* isAncestor(ctx.repo, pull.head.sha, tip))
+      )
+        return true
+    return false
   })
 
 /**
@@ -413,6 +440,10 @@ const updatePull = (
       let result: "merged" | "ours"
       let commit: string
       if (attemptMerge._tag === "Merged") {
+        // GitHub tests and merges the pull request as its merge with the integration branch, so a
+        // push here would only start its checks again.
+        if (!(yield* holdsSquashedWork(ctx, tip, target, yield* mergedPulls)))
+          return outcome("mergeable", "merges cleanly as it is")
         result = "merged"
         commit = attemptMerge.commit
       } else {
@@ -466,9 +497,10 @@ const updatePull = (
   })
 
 /**
- * After a squash into the integration branch, brings every open same-repository pull request into
- * it up to date: merges the integration branch when that is clean, keeps the branch's tree when the
- * conflict is only the squash's own (see `squashOnlyConflict`), and otherwise leaves the branch
+ * After a squash into the integration branch, keeps every open same-repository pull request into it
+ * mergeable. One that merges cleanly is left alone, unless its branch holds the squashed commits:
+ * then the integration branch is merged into it. When the conflict is only the squash's own (see
+ * `squashOnlyConflict`) the branch keeps its tree, and any other conflict leaves the branch
  * untouched and comments once. The work is driven by the current open pull requests, so reruns and
  * skipped events converge.
  */
@@ -482,7 +514,7 @@ export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyAr
       ...pulls.filter((pull) => ineligible(base, pull) === undefined).map((pull) => pull.head.ref),
     ])
     yield* needBranch(ctx, integration)
-    // Read only when a conflict needs it, and then once.
+    // Read only when a branch lacks the integration branch, and then once.
     let merged: ReadonlyArray<Pull> | undefined
     const mergedPulls = Effect.suspend(() =>
       merged !== undefined
