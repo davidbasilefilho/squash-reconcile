@@ -15,8 +15,8 @@ import {
   merge,
   mergeOurs,
   push,
-} from "./git.ts"
-import { type GitHubApi, type Pull } from "./github.ts"
+} from "../src/git.ts"
+import { type GitHubApi, type Pull } from "../src/github.ts"
 import {
   conflictComment,
   type Context,

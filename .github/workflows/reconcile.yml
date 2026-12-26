@@ -54,6 +54,6 @@ jobs:
           permission-workflows: write
       - name: Reconcile
         if: env.APP_CONFIGURED == 'true'
-        uses: ./
+        uses: ./squash-reconcile
         with:
           token: ${{ steps.app-token.outputs.token }}

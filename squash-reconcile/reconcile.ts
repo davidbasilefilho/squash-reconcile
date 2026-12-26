@@ -25,8 +25,8 @@ import {
   push,
   treeOf,
   textOf,
-} from "./git.ts"
-import { type ApiError, type GitHubApi, makeGitHub, type Pull } from "./github.ts"
+} from "../src/git.ts"
+import { type ApiError, type GitHubApi, makeGitHub, type Pull } from "../src/github.ts"
 
 /** A reconciliation cannot proceed safely; the run fails so a person looks at it. */
 export class ReconcileError extends Data.TaggedError("ReconcileError")<{
@@ -52,8 +52,7 @@ export type Failure = ReconcileError | GitError | ApiError
 const fail = (detail: string) => Effect.fail(new ReconcileError({ detail }))
 
 /** Where the one-time setup is described; error messages point there. */
-export const setupDocs =
-  "https://github.com/davidbasilefilho/squash-reconcile/blob/main/docs/setup.md"
+export const setupDocs = "https://github.com/davidbasilefilho/worker-app/blob/main/docs/setup.md"
 
 /**
  * The long-lived branches. Pull requests squash into `integration`, and `integration` squashes into
@@ -91,7 +90,7 @@ export interface Context {
 
 const fullSha = /^[0-9a-f]{40}$/
 
-const project = "[squash-reconcile](https://github.com/davidbasilefilho/squash-reconcile)"
+const project = "[squash-reconcile](https://github.com/davidbasilefilho/worker-app)"
 
 const footer = (ctx: Context) =>
   ctx.runUrl === undefined
@@ -483,6 +482,11 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
         )
       const kept: KeptConflict[] = []
       for (const change of brought) {
+        // The comment shortens a long list and leaves generated files out; this has them all.
+        if (change.files.length > 0)
+          yield* Console.log(
+            `#${change.number} did not fit ${integration} in ${JSON.stringify(change.files)}`,
+          )
         const files = yield* writtenFiles(repo, target, change.files)
         if (files.length > 0) kept.push({ number: change.number, files })
       }

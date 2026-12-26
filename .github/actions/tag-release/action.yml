@@ -62,7 +62,7 @@ runs:
           exit 1
         fi
 
-        args=(--target "$SHA" --title "Squash Reconcile ${version}" --generate-notes)
+        args=(--target "$SHA" --title "Worker App ${version}" --generate-notes)
         if [ "$PRERELEASE" = "true" ]; then
           args+=(--prerelease --latest=false)
         else

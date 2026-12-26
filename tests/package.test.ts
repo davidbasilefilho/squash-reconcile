@@ -47,7 +47,7 @@ test("the version is strictly greater than main's", async () => {
 
 test("every external action is pinned to a full commit SHA with a version comment", async () => {
   const files = [
-    "action.yml",
+    ...new Glob("*/action.yml").scanSync({ cwd: root }),
     ...new Glob(".github/{workflows,actions}/**/*.yml").scanSync({ cwd: root, dot: true }),
   ]
   const bad: string[] = []

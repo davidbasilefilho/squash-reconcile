@@ -16,7 +16,7 @@ export const TITLE_PAIRS = {
  * leaves the scope out.
  */
 export const SCOPES = {
-  action: "action.yml, its inputs and what a run does",
+  action: "the actions, their inputs and what a run does",
   ci: "this repository's workflows and checks",
   deps: "the dependencies and the tools",
   release: "the version and its publication",
