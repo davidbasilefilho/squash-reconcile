@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
 
 const root = join(import.meta.dir, "..")
-const action = Bun.YAML.parse(await Bun.file(join(root, "squash-reconcile/action.yml")).text()) as {
+
+interface Action {
   inputs: Record<string, unknown>
   runs: {
     using: string
@@ -17,54 +18,100 @@ const action = Bun.YAML.parse(await Bun.file(join(root, "squash-reconcile/action
     }>
   }
 }
-const steps = action.runs.steps
-const runSteps = steps.filter((step) => step.run !== undefined)
-const reconcile = steps.find((step) => step.name === "Reconcile")
 
-test("the action is composite, with the inputs the docs describe", () => {
-  expect(action.runs.using).toBe("composite")
-  expect(Object.keys(action.inputs).sort()).toEqual(
-    [
-      "integration-branch",
-      "release-branch",
-      "skip-branches",
-      "stabilization-branch",
-      "token",
-    ].sort(),
-  )
-})
+/** Each action, with the variables its program reads and the input each one carries. */
+const actions: ReadonlyArray<[string, Record<string, string>]> = [
+  [
+    "squash-reconcile",
+    {
+      RECONCILE_TOKEN: "token",
+      RECONCILE_RELEASE_BRANCH: "release-branch",
+      RECONCILE_INTEGRATION_BRANCH: "integration-branch",
+      RECONCILE_STABILIZATION_BRANCH: "stabilization-branch",
+      RECONCILE_SKIP_BRANCHES: "skip-branches",
+    },
+  ],
+  [
+    "release",
+    {
+      RELEASE_TOKEN: "token",
+      RELEASE_VERSION: "version",
+      RELEASE_VERSION_FILE: "version-file",
+      RELEASE_PRERELEASE: "prerelease",
+      RELEASE_TAG_PREFIX: "tag-prefix",
+      RELEASE_NAME: "name",
+      RELEASE_FILES: "files",
+      RELEASE_NOTES: "notes",
+    },
+  ],
+  [
+    "check-pull-request",
+    {
+      CHECK_TOKEN: "token",
+      CHECK_TITLE: "check-title",
+      CHECK_TYPES: "types",
+      CHECK_EMOJIS: "emojis",
+      CHECK_SCOPES: "scopes",
+      CHECK_RELEASE_BRANCH: "release-branch",
+      CHECK_SOURCE_BRANCH: "source-branch",
+      CHECK_ALLOW_FORKS: "allow-forks",
+      CHECK_VERSION_FILE: "version-file",
+      CHECK_VERSION_IGNORE: "version-ignore",
+    },
+  ],
+]
 
-test("no expression reaches a run script: every input goes through the step's environment", () => {
-  expect(runSteps.length).toBeGreaterThan(0)
-  for (const step of runSteps) expect(step.run).not.toContain("${{")
-})
+describe.each(actions)("%s", (name, variables) => {
+  const read = async () => {
+    const action = Bun.YAML.parse(await Bun.file(join(root, name, "action.yml")).text()) as Action
+    const steps = action.runs.steps
+    return {
+      action,
+      steps,
+      runSteps: steps.filter((step) => step.run !== undefined),
+      program: steps.find((step) => step.run === `bun --no-env-file ${name}/main.ts`),
+    }
+  }
 
-test("every run step runs in the folder of this repository's files, never in the workspace", () => {
-  for (const step of runSteps)
-    expect(step["working-directory"]).toBe("${{ github.action_path }}/..")
-})
-
-test("dependencies install from the action's own lockfile, without scripts or dev tools, and without the token", () => {
-  const install = runSteps.find((step) => step.run?.startsWith("bun install"))
-  expect(install?.run).toBe("bun install --frozen-lockfile --production --ignore-scripts")
-  expect(JSON.stringify(install?.env ?? {})).not.toContain("token")
-})
-
-test("only the reconcile step receives the token, under the names the program reads", () => {
-  expect(reconcile?.run).toBe("bun --no-env-file squash-reconcile/main.ts")
-  expect(reconcile?.env).toEqual({
-    RECONCILE_TOKEN: "${{ inputs.token }}",
-    RECONCILE_RELEASE_BRANCH: "${{ inputs.release-branch }}",
-    RECONCILE_INTEGRATION_BRANCH: "${{ inputs.integration-branch }}",
-    RECONCILE_STABILIZATION_BRANCH: "${{ inputs.stabilization-branch }}",
-    RECONCILE_SKIP_BRANCHES: "${{ inputs.skip-branches }}",
+  test("is composite, with the inputs its page describes", async () => {
+    const { action } = await read()
+    expect(action.runs.using).toBe("composite")
+    expect(Object.keys(action.inputs).sort()).toEqual(Object.values(variables).sort())
+    const page = await Bun.file(join(root, "docs", `${name}.md`)).text()
+    for (const input of Object.keys(action.inputs)) expect(page).toContain(`| \`${input}\` `)
   })
-  for (const step of steps.filter((other) => other !== reconcile))
-    expect(JSON.stringify(step)).not.toContain("inputs.token")
-})
 
-test("no workspace file picks the Bun version", () => {
-  const setup = steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"))
-  expect(setup?.with?.["bun-version"]).toBeString()
-  expect(setup?.with?.["bun-version-file"]).toBeUndefined()
+  test("no expression reaches a run script: every input goes through the step's environment", async () => {
+    const { runSteps } = await read()
+    expect(runSteps.length).toBeGreaterThan(0)
+    for (const step of runSteps) expect(step.run).not.toContain("${{")
+  })
+
+  test("every run step runs in the folder of this repository's files, never in the workspace", async () => {
+    for (const step of (await read()).runSteps)
+      expect(step["working-directory"]).toBe("${{ github.action_path }}/..")
+  })
+
+  test("dependencies install from the action's own lockfile, without scripts or dev tools, and without the token", async () => {
+    const install = (await read()).runSteps.find((step) => step.run?.startsWith("bun install"))
+    expect(install?.run).toBe("bun install --frozen-lockfile --production --ignore-scripts")
+    expect(JSON.stringify(install?.env ?? {})).not.toContain("token")
+  })
+
+  test("only the program's step receives the token, under the names the program reads", async () => {
+    const { steps, program } = await read()
+    expect(program?.env).toEqual(
+      Object.fromEntries(
+        Object.entries(variables).map(([variable, input]) => [variable, `\${{ inputs.${input} }}`]),
+      ),
+    )
+    for (const step of steps.filter((other) => other !== program))
+      expect(JSON.stringify(step)).not.toContain("inputs.token")
+  })
+
+  test("no workspace file picks the Bun version", async () => {
+    const setup = (await read()).steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"))
+    expect(setup?.with?.["bun-version"]).toBeString()
+    expect(setup?.with?.["bun-version-file"]).toBeUndefined()
+  })
 })

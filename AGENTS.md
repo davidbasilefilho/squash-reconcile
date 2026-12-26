@@ -10,13 +10,28 @@ Do the same thing the same way everywhere, so that when two things differ, the d
 
 ## Safety
 
-The actions hold a key that can push to a protected branch, so their safety rests on these guards. The first four are about Squash Reconcile, the action that merges. A change that touches one needs a test that fails without it.
+The actions hold a token that can push to a branch or publish a release, so their safety rests on these guards. A change that touches one needs a test that fails without it.
+
+Squash Reconcile, whose key can push to a protected branch:
 
 - The merge pushed to the integration branch changes no file, unless it brings a pull request from the stabilization branch, which a repository has to turn on.
 - A push only adds commits, and only while the branch is still the commit the merge was made on (the lease).
 - Merges run without a work tree, in a new clone outside the action's folder.
 - Branch names are checked before they reach Git.
 - Only fetch and push receive the token. The after-merge script of a repository gets neither the token nor a link to the clone.
+
+Release:
+
+- A published release is never changed, and a tag is only created, never moved.
+- The files go into a draft, and the release is published last.
+
+Check Pull Request:
+
+- It only reads, and never checks out or runs a file of the pull request.
+
+All of them:
+
+- Text from a pull request, a tag, a file name or an input never becomes part of a command, or a workflow command in the log.
 
 ## Code
 

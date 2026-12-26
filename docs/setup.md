@@ -1,6 +1,6 @@
 # Setup
 
-This page creates the GitHub App and adds the first action, [`squash-reconcile`](squash-reconcile.md), to a repository. You create the App once, and repeat the steps after it for each repository, as its owner. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
+This page creates the GitHub App and adds [`squash-reconcile`](squash-reconcile.md), the one action that needs it, to a repository. You create the App once, and repeat the steps after it for each repository, as its owner. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
 
 ## Before you start
 

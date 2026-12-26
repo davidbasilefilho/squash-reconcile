@@ -1,49 +1,69 @@
+import { join } from "node:path"
+
 import { Console, Data, Effect, Schema } from "effect"
 
-/**
- * The emoji shortcode each Conventional Commits type takes in this repository's titles. A shortcode
- * is ASCII text (`:wrench:`), never the Unicode character, and only its own types may follow it.
- */
-export const TITLE_PAIRS = {
-  ":tada:": ["feat", "perf", "release"],
-  ":wrench:": ["fix"],
-  ":blue_book:": ["docs"],
-  ":broom:": ["chore", "refactor", "test", "ci", "build", "style", "revert"],
-} as const
+import { describeTitle, type Grammar, isTitle, readGrammar } from "../check-pull-request/title.ts"
+import { open } from "../src/github.ts"
+
+const workflow = ".github/workflows/validation.yml"
+
+const WorkflowSchema = open({
+  jobs: open({
+    "branch-model": open({
+      steps: Schema.Array(
+        open({
+          uses: Schema.optionalKey(Schema.String),
+          with: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+        }),
+      ),
+    }),
+  }),
+})
+const TitleInputs = open({
+  types: Schema.optionalKey(Schema.String),
+  emojis: Schema.String,
+  scopes: Schema.String,
+})
+
+/** The titles of this repository could not be read from its workflow. */
+export class GrammarUnreadable extends Data.TaggedError("GrammarUnreadable")<{
+  readonly file: string
+}> {
+  /** The description shown to the user. */
+  override get message() {
+    return `The branch-model job in ${this.file} gives check-pull-request no usable emojis and scopes`
+  }
+}
 
 /**
- * The scopes a title may name, each with what it covers. A change that spans parts, or fits none,
- * leaves the scope out.
+ * The titles this repository accepts: those that the `branch-model` job has check-pull-request
+ * accept, so a commit and a pull request follow one grammar.
  */
-export const SCOPES = {
-  action: "the actions, their inputs and what a run does",
-  ci: "this repository's workflows and checks",
-  deps: "the dependencies and the tools",
-  release: "the version and its publication",
-} as const
-
-const pairs = Object.entries(TITLE_PAIRS)
-const scopes = Object.keys(SCOPES)
-
-/** A title in this repository's grammar, shared by commit subjects and pull request titles. */
-export const CommitTitle = Schema.String.check(
-  Schema.isPattern(
-    new RegExp(
-      `^(${pairs.map(([emoji, types]) => `${emoji} (${types.join("|")})`).join("|")})(\\((${scopes.join("|")})\\))?!?: [^ ]`,
-    ),
-  ),
-)
-/** A title in this repository's grammar. */
-export type CommitTitle = typeof CommitTitle.Type
+export const repositoryGrammar: Effect.Effect<Grammar, GrammarUnreadable> = Effect.gen(
+  function* () {
+    const text = yield* Effect.tryPromise(() =>
+      Bun.file(join(import.meta.dir, "..", workflow)).text(),
+    )
+    const parsed = yield* Effect.try({ try: () => Bun.YAML.parse(text), catch: () => undefined })
+    const { jobs } = yield* Schema.decodeUnknownEffect(WorkflowSchema)(parsed)
+    const step = jobs["branch-model"].steps.find(({ uses }) => uses === "./check-pull-request")
+    const {
+      types = "",
+      emojis,
+      scopes,
+    } = yield* Schema.decodeUnknownEffect(TitleInputs)(step?.with)
+    return yield* readGrammar({ types, emojis, scopes })
+  },
+).pipe(Effect.mapError(() => new GrammarUnreadable({ file: workflow })))
 
 /** A title that does not follow the grammar. */
 export class CommitTitleRefused extends Data.TaggedError("CommitTitleRefused")<{
   readonly title: string
+  readonly grammar: Grammar
 }> {
   /** The description shown to the user. */
   override get message() {
-    const types = pairs.map(([emoji, names]) => `${emoji} ${names.join(", ")}`).join("; ")
-    return `${JSON.stringify(this.title)} is not "<emoji> <type>(<scope>): <summary>". The emoji follows the type (${types}) and the scope is optional (${scopes.join(", ")}), for example ":wrench: fix(action): keep the author's commit"`
+    return `${JSON.stringify(this.title)} is not ${describeTitle(this.grammar)}`
   }
 }
 
@@ -51,7 +71,7 @@ export class CommitTitleRefused extends Data.TaggedError("CommitTitleRefused")<{
 export class Usage extends Data.TaggedError("Usage")<{ readonly args: ReadonlyArray<string> }> {
   /** The description shown to the user. */
   override get message() {
-    return `Expected "title <title>" or "message <message-file>"; got ${this.args.join(" ") || "nothing"}`
+    return `Expected "message <message-file>"; got ${this.args.join(" ") || "nothing"}`
   }
 }
 
@@ -65,12 +85,6 @@ export class MessageUnreadable extends Data.TaggedError("MessageUnreadable")<{
   }
 }
 
-/** Fails with `CommitTitleRefused` unless `title` is in the grammar. */
-export const checkTitle = (title: string): Effect.Effect<CommitTitle, CommitTitleRefused> =>
-  Schema.decodeUnknownEffect(CommitTitle)(title).pipe(
-    Effect.mapError(() => new CommitTitleRefused({ title })),
-  )
-
 // Git and rebase write these subjects themselves, so a person did not choose them.
 const generated = /^(Merge |Revert "|(?:fixup|squash|amend)! )/
 
@@ -79,25 +93,29 @@ const generated = /^(Merge |Revert "|(?:fixup|squash|amend)! )/
  * Subjects Git writes itself (merge, revert, fixup, squash and amend) pass unchecked.
  *
  * @example
- *   checkMessage("\n# Please enter the message\n:wrench: fix: x\n") // succeeds
+ *   checkMessage(grammar, "\n# Please enter the message\n:wrench: fix: x\n") // succeeds
  */
-export const checkMessage = (message: string): Effect.Effect<void, CommitTitleRefused> => {
+export const checkMessage = (
+  grammar: Grammar,
+  message: string,
+): Effect.Effect<void, CommitTitleRefused> => {
   const title =
     message.split(/\r?\n/).find((line) => line.trim() !== "" && !line.startsWith("#")) ?? ""
-  return generated.test(title) ? Effect.void : Effect.asVoid(checkTitle(title))
+  return generated.test(title) || isTitle(grammar, title)
+    ? Effect.void
+    : Effect.fail(new CommitTitleRefused({ title, grammar }))
 }
 
 const main = (args: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     const [command, value, ...rest] = args
-    if (value === undefined || rest.length > 0) return yield* new Usage({ args })
-    if (command === "title") return yield* Effect.asVoid(checkTitle(value))
-    if (command !== "message") return yield* new Usage({ args })
+    if (command !== "message" || value === undefined || rest.length > 0)
+      return yield* new Usage({ args })
     const message = yield* Effect.tryPromise({
       try: () => Bun.file(value).text(),
       catch: () => new MessageUnreadable({ file: value }),
     })
-    yield* checkMessage(message)
+    yield* checkMessage(yield* repositoryGrammar, message)
   }).pipe(
     Effect.catch((error) =>
       Console.error(`error: ${error._tag}: ${error.message}`).pipe(

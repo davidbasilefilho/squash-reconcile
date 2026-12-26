@@ -31,6 +31,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Tag and release
-        uses: ./.github/actions/tag-release
+        uses: ./release
         with:
+          name: Worker App
           prerelease: "true"
