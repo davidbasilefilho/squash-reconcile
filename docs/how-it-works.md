@@ -25,7 +25,7 @@ It first repeats the step above if `main` is not in `dev` yet, so a run that fai
 - **It merges cleanly.** The branch is left alone. Updating it would only start its checks again.
 - **It merges cleanly, but holds commits that were already squashed.** `dev` is merged into the branch, so the pull request shows only its own changes.
 - **It conflicts only because of commits that were already squashed.** The branch's files stay and the conflict is gone. This is the usual case of a pull request built on top of another one. The action accepts it only when everything `dev` gained is either the exact squash of a pull request the branch already holds, or a merge that changed nothing.
-- **It has a real conflict.** The branch is left alone, and the pull request gets one comment that names the files, 30 at most. A new run does not repeat it. If you push to the branch and it conflicts again, you get a new comment.
+- **It has a real conflict.** The branch is left alone, and the pull request gets one comment with the files, grouped by folder, and the commands to fix it. A new run does not repeat it. If you push to the branch and it conflicts again, you get a new comment.
 
 Pull requests from forks, into other branches, or from a branch that matches `skip-branches` are left alone. So are branches whose names have unusual characters: only letters, digits, `.`, `_`, `-` and `/` are accepted.
 

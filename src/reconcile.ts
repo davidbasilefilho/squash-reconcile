@@ -377,9 +377,11 @@ const conflictMarker = (tip: string, files: ReadonlyArray<string>) => {
 }
 
 /**
- * The longest path shown in the comment: with the 30 listed paths it stays far below GitHub's 65536
- * characters.
+ * The most folders and files of a folder the comment names, and the longest name: the comment stays
+ * readable on a phone and far below GitHub's 65536 characters.
  */
+const maxShownFolders = 8
+const maxShownFiles = 5
 const maxShownName = 200
 
 const safeName = (name: string) => {
@@ -391,22 +393,58 @@ const safeName = (name: string) => {
     : chars.join("")
 }
 
-/** The one comment a conflicting pull request gets; the marker keeps a rerun from posting it again. */
+const countOf = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
+
+/**
+ * The files as a Markdown list with one entry per folder, so a long path is written once. The
+ * folders with the fewest files come first: a file someone wrote is not lost under a folder of
+ * generated ones.
+ */
+const listByFolder = (files: ReadonlyArray<string>) => {
+  const folders = Map.groupBy(files, (file) => file.slice(0, file.lastIndexOf("/") + 1))
+  const sorted = [...folders].sort(([, one], [, other]) => one.length - other.length)
+  const shown = sorted.slice(0, maxShownFolders).map(([folder, paths]) => {
+    const names = paths
+      .slice(0, maxShownFiles)
+      .map((path) => `\`${safeName(path.slice(folder.length))}\``)
+    if (paths.length > names.length) names.push(`and ${paths.length - names.length} more`)
+    const title = folder === "" ? "Top folder" : `\`${safeName(folder.slice(0, -1))}\``
+    return `- **${title}** (${countOf(paths.length, "file")})<br>${names.join(", ")}`
+  })
+  const rest = sorted.slice(maxShownFolders)
+  if (rest.length > 0) {
+    const count = rest.reduce((sum, [, paths]) => sum + paths.length, 0)
+    shown.push(`- and ${countOf(count, "file")} in ${countOf(rest.length, "more folder")}`)
+  }
+  return shown
+}
+
+/**
+ * The one comment a conflicting pull request gets; the marker keeps a rerun from posting it again.
+ * It is often read in an email on a phone, so it says what happened and what to do in short parts,
+ * with nothing that needs GitHub's own page to fold or style it.
+ */
 export const conflictComment = (
   ctx: Context,
-  target: string,
+  branch: string,
   files: ReadonlyArray<string>,
   marker: string,
 ) => {
   const integration = ctx.branches.integration
-  const shown = files.slice(0, 30).map((file) => `- \`${safeName(file)}\``)
-  if (files.length > shown.length) shown.push(`- and ${files.length - shown.length} more`)
   return [
-    `\`${integration}\` (\`${target.slice(0, 12)}\`) moved after this branch last held it, and merging it conflicts in:`,
+    `### This pull request conflicts with \`${integration}\``,
     "",
-    ...shown,
+    `Both changed the same parts of **${countOf(files.length, "file")}**. Your branch is as you left it.`,
     "",
-    `This branch was left untouched. Merge \`${integration}\` into it and resolve the conflicts, so the pull request into \`${integration}\` stays mergeable.`,
+    ...listByFolder(files),
+    "",
+    "**To fix it**, run this, resolve the conflicts, then commit and push:",
+    "",
+    "```sh",
+    "git fetch origin",
+    `git switch ${branch}`,
+    `git merge origin/${integration}`,
+    "```",
     "",
     footer(ctx),
     marker,
@@ -458,7 +496,7 @@ const updatePull = (
             )
           yield* ctx.api.comment(
             pull.number,
-            conflictComment(ctx, target, attemptMerge.files, marker),
+            conflictComment(ctx, branch, attemptMerge.files, marker),
           )
           return outcome(
             "conflict",

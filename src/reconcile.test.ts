@@ -635,16 +635,39 @@ describe("dev into open pull requests", () => {
     expect(await remoteSha(box, "tools/state")).toBe(tip)
   })
 
+  test("the conflict comment writes each folder once, the smallest first, and says how to fix it", async () => {
+    const { api } = fakeGitHub(await sandbox())
+    const generated = Array.from({ length: 45 }, (_, index) => `dist/scripts/chunk-${index}.js`)
+
+    const body = conflictComment(
+      contextFor(await sandbox(), api),
+      "feature-a",
+      ["README.md", ...generated, "docs/guide/hooks.md", "docs/guide/a`b.md"],
+      "<!-- marker -->",
+    )
+
+    expect(body.split("\n").filter((line) => line.startsWith("- "))).toEqual([
+      "- **Top folder** (1 file)<br>`README.md`",
+      "- **`docs/guide`** (2 files)<br>`hooks.md`, `a?b.md`",
+      "- **`dist/scripts`** (45 files)<br>`chunk-0.js`, `chunk-1.js`, `chunk-2.js`, `chunk-3.js`, `chunk-4.js`, and 40 more",
+    ])
+    expect(body).toContain("**48 files**")
+    expect(body).toContain("git switch feature-a\ngit merge origin/dev\n")
+    expect(body.endsWith("<!-- marker -->")).toBe(true)
+  })
+
   test("caps the conflict comment well below GitHub's comment size limit", async () => {
     const box = await sandbox()
     const { api } = fakeGitHub(box)
-    const names = Array.from({ length: 500 }, (_, index) => `${"d/".repeat(1000)}file-${index}.ts`)
+    const names = Array.from(
+      { length: 500 },
+      (_, index) => `${"d/".repeat(1000)}${index % 50}/${"f".repeat(500)}-${index}.ts`,
+    )
 
-    const body = conflictComment(contextFor(box, api), "a".repeat(40), names, "<!-- marker -->")
+    const body = conflictComment(contextFor(box, api), "feature-a", names, "<!-- marker -->")
 
-    expect(body.length).toBeLessThan(10_000)
-    expect(body).toContain("and 470 more")
-    expect(body.endsWith("<!-- marker -->")).toBe(true)
+    expect(body.length).toBeLessThan(15_000)
+    expect(body).toContain("and 420 files in 42 more folders")
   })
 
   test("a conflict the squash did not cause leaves the branch untouched and comments once", async () => {
