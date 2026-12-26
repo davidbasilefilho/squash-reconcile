@@ -232,7 +232,7 @@ const claimTag = (releases: Releases, name: string, commit: string) =>
   )
 
 /**
- * Says which drafts earlier runs left for the tag. It deletes none, because another run can publish
+ * Says which drafts other runs left for the tag. It deletes none, because another run can publish
  * its draft at any moment, and a delete would then take a published release away.
  */
 const reportLeftovers = (releases: Releases, tag: string, own: number) =>
@@ -242,7 +242,7 @@ const reportLeftovers = (releases: Releases, tag: string, own: number) =>
     )
     if (left.length > 0)
       yield* Console.log(
-        `::notice::${left.length} unfinished draft(s) of ${tag} from earlier runs are still among the releases. You can delete them there`,
+        `::notice::${left.length} unfinished draft(s) of ${tag} from other runs are among the releases. You can delete them there once no run is in progress`,
       )
   }).pipe(Effect.ignore)
 
@@ -330,6 +330,11 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
           )
       }
       yield* claimTag(releases, tag, commit)
+      // The uploads take a while, and another run can have published the version meanwhile.
+      if ((yield* releases.published(tag)) !== undefined)
+        return yield* fail(
+          `Another run published ${tag} while this one added its files, so this one published nothing. Run the job again`,
+        )
       yield* releases.update(draft.id, fields)
       yield* reportLeftovers(releases, tag, draft.id)
     }

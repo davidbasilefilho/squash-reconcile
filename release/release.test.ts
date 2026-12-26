@@ -279,6 +279,22 @@ describe("a rerun", () => {
     ])
   })
 
+  test("publishes nothing when an overlapping run published the version during the uploads", async () => {
+    const github = fakeGitHub()
+    github.state.before = (request) => {
+      const [first] = github.state.releases
+      if (request !== "POST /git/refs" || first === undefined) return
+      github.state.tags.set("v0.3.0", { type: "commit", sha: commit })
+      github.state.releases.push({ ...first, id: 50, draft: false })
+    }
+
+    const result = await run(github, { RELEASE_FILES: "dist/*" }, archives)
+
+    expect(result.exitCode).toBe(1)
+    expect(result.log).toContain("Another run published v0.3.0")
+    expect(github.state.releases.filter(({ draft }) => !draft).map(({ id }) => id)).toEqual([50])
+  })
+
   test("without files completes a run that only made the tag", async () => {
     const github = fakeGitHub()
     github.state.broken = (change) => change === "POST /releases"
