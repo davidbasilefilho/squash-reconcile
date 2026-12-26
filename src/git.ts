@@ -310,11 +310,66 @@ export const merge = (
     return { _tag: "Merged", commit: yield* commitTree(repo, tree, ours, theirs, message) } as const
   })
 
-/** The paths `git diff <args>` lists. */
-const pathsOf = (repo: GitRepo, args: ReadonlyArray<string>) =>
-  gitOut(repo, ["diff", "--name-only", "-z", ...args]).pipe(
-    Effect.map((output) => output.split("\0").filter((path) => path !== "")),
+/** The files of a commit or tree: each path with its mode and object. */
+const filesOf = (repo: GitRepo, tree: string) =>
+  gitOut(repo, [
+    "ls-tree",
+    "-r",
+    "-z",
+    "--format=%(objectmode),%(objectname)%x09%(path)",
+    tree,
+  ]).pipe(
+    Effect.map((output) => {
+      const entries = output.split("\0").filter((entry) => entry !== "")
+      return new Map(
+        entries.map((entry) => {
+          const tab = entry.indexOf("\t")
+          return [entry.slice(tab + 1), entry.slice(0, tab)] as const
+        }),
+      )
+    }),
   )
+
+/**
+ * The files `ours` changed since the two parted whose change is not in `settled`, the merge of the
+ * two. A change may have moved with its file, so it counts as there when the file is there whole
+ * under a new name, or when `theirs` renamed it to a name that was free and the merge changed what
+ * `theirs` has there. In doubt it counts as lost, because a file too many does less harm.
+ */
+const lostChanges = (repo: GitRepo, ours: string, theirs: string, settled: string) =>
+  Effect.gen(function* () {
+    const base = yield* gitOut(repo, ["merge-base", ours, theirs])
+    const before = yield* filesOf(repo, base)
+    const mine = yield* filesOf(repo, ours)
+    const other = yield* filesOf(repo, theirs)
+    const merged = yield* filesOf(repo, settled)
+    const missing = [...mine].filter(
+      ([path, entry]) => before.get(path) !== entry && !merged.has(path),
+    )
+    if (missing.length === 0) return []
+    const arrived = new Set([...merged].flatMap(([path, entry]) => (mine.has(path) ? [] : [entry])))
+    // Three fields for each file: the status, the old path and the new one.
+    const renames = [
+      "diff",
+      "--name-status",
+      "-z",
+      "--find-renames",
+      "--diff-filter=R",
+      base,
+      theirs,
+    ]
+    const fields = (yield* gitOut(repo, renames)).split("\0")
+    const movedTo = new Map(
+      fields.flatMap((path, index) =>
+        index % 3 === 1 ? [[path, fields[index + 1] ?? ""] as const] : [],
+      ),
+    )
+    return missing.filter(([path, entry]) => {
+      if (arrived.has(entry)) return false
+      const moved = movedTo.get(path) ?? ""
+      return mine.has(moved) || !merged.has(moved) || merged.get(moved) === other.get(moved)
+    })
+  })
 
 /** The clone with an index of its own, so a tree can be built without the clone's. */
 const withIndex = (repo: GitRepo, name: string): GitRepo => ({
@@ -325,9 +380,9 @@ const withIndex = (repo: GitRepo, name: string): GitRepo => ({
 /**
  * Merges `theirs` into `ours` like `merge`, but never conflicts: `ours` stays wherever the two
  * changed the same lines, one deleted what the other changed, or one put a folder or a link where
- * the other has a file. A file that `ours` changed also stays when `theirs` renamed it to a name
- * that `ours` uses. Everything else merges as usual, with `followFolders`. Returns the merge and
- * the files that only stayed because of that rename.
+ * the other has a file. A file that `ours` changed also stays when its change would be lost, as
+ * when `theirs` renamed it to a name that `ours` uses. Everything else merges as usual, with
+ * `followFolders`. Returns the merge and the files that stayed for that reason.
  */
 export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, message: string) =>
   Effect.gen(function* () {
@@ -364,18 +419,20 @@ export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, mes
       yield* gitOut(index, ["update-index", "--add", "--replace", "--cacheinfo", entry])
 
     const settled = yield* gitOut(index, ["write-tree"])
-    const base = yield* gitOut(repo, ["merge-base", ours, theirs])
-    const changed = new Set(yield* pathsOf(repo, ["--no-renames", "--diff-filter=AMT", base, ours]))
-    const lost = yield* pathsOf(repo, ["--find-renames", "--diff-filter=D", ours, settled])
-    const restored = lost.filter((path) => changed.has(path))
-    for (const path of restored) {
-      const listing = ["--literal-pathspecs", "ls-tree", "-z", ours, "--", path]
-      const [mode, , object] = (yield* gitOut(repo, listing)).split(/[ \t]/)
-      const entry = `${mode},${object},${path}`
-      yield* gitOut(index, ["update-index", "--add", "--replace", "--cacheinfo", entry])
-    }
+    const restored = yield* lostChanges(repo, ours, theirs, settled)
+    for (const [path, entry] of restored)
+      yield* gitOut(index, [
+        "update-index",
+        "--add",
+        "--replace",
+        "--cacheinfo",
+        `${entry},${path}`,
+      ])
     const final = yield* gitOut(index, ["write-tree"])
-    return { commit: yield* commitTree(repo, final, ours, theirs, message), restored }
+    return {
+      commit: yield* commitTree(repo, final, ours, theirs, message),
+      restored: restored.map(([path]) => path),
+    }
   })
 
 /**
