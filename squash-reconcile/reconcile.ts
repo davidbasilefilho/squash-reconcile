@@ -482,6 +482,11 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
         )
       const kept: KeptConflict[] = []
       for (const change of brought) {
+        // The comment shortens a long list and leaves generated files out; this has them all.
+        if (change.files.length > 0)
+          yield* Console.log(
+            `#${change.number} did not fit ${integration} in ${JSON.stringify(change.files)}`,
+          )
         const files = yield* writtenFiles(repo, target, change.files)
         if (files.length > 0) kept.push({ number: change.number, files })
       }
