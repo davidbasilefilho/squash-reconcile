@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { join } from "node:path"
 
 const root = join(import.meta.dir, "..")
-const action = Bun.YAML.parse(await Bun.file(join(root, "action.yml")).text()) as {
+const action = Bun.YAML.parse(await Bun.file(join(root, "squash-reconcile/action.yml")).text()) as {
   inputs: Record<string, unknown>
   runs: {
     using: string
@@ -39,8 +39,9 @@ test("no expression reaches a run script: every input goes through the step's en
   for (const step of runSteps) expect(step.run).not.toContain("${{")
 })
 
-test("every run step runs in the action's own folder, never in the workspace", () => {
-  for (const step of runSteps) expect(step["working-directory"]).toBe("${{ github.action_path }}")
+test("every run step runs in the folder of this repository's files, never in the workspace", () => {
+  for (const step of runSteps)
+    expect(step["working-directory"]).toBe("${{ github.action_path }}/..")
 })
 
 test("dependencies install from the action's own lockfile, without scripts or dev tools, and without the token", () => {
@@ -50,7 +51,7 @@ test("dependencies install from the action's own lockfile, without scripts or de
 })
 
 test("only the reconcile step receives the token, under the names the program reads", () => {
-  expect(reconcile?.run).toBe("bun --no-env-file src/main.ts")
+  expect(reconcile?.run).toBe("bun --no-env-file squash-reconcile/main.ts")
   expect(reconcile?.env).toEqual({
     RECONCILE_TOKEN: "${{ inputs.token }}",
     RECONCILE_RELEASE_BRANCH: "${{ inputs.release-branch }}",

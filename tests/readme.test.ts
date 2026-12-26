@@ -13,9 +13,9 @@ const headings = (text: string): ReadonlyArray<string> => {
 describe("README.md", () => {
   test("keeps its sections in the order the maintainer set, so a reader finds the same things in the same place", async () => {
     expect(headings(await Bun.file(join(import.meta.dir, "../README.md")).text())).toEqual([
-      "# Squash Reconcile",
+      "# Worker App",
       "## 📦 How do I install it?",
-      "## 💡 Why Squash Reconcile?",
+      "## 💡 Why Worker App?",
       "## 🔧 Development",
       "## ❤️ Special thanks",
       "## 📄 License",

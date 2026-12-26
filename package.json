@@ -1,8 +1,8 @@
 {
-  "name": "squash-reconcile",
+  "name": "worker-app",
   "version": "0.2.0",
   "private": true,
-  "description": "A GitHub Action that keeps a squash-only release branch, its integration branch and the open pull requests free of the conflicts squash merges cause.",
+  "description": "Ready-made GitHub Actions that do the routine work of a repository through a GitHub App of its owner.",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {

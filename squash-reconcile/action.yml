@@ -39,20 +39,20 @@ runs:
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version: "^1.5.0"
-    # The action's own dependencies, from its own lockfile, without install scripts. Everything runs
-    # in the action's folder, never in the workspace, so no file of the repository being reconciled
+    # The actions' own dependencies, from their own lockfile, without install scripts. Everything runs
+    # in the folder of this repository's files, never in the workspace, so no file of the repository being reconciled
     # (a bunfig.toml, an .env, a node_modules) can configure the program that holds the token.
     - name: Install the action's dependencies
       shell: bash
-      working-directory: ${{ github.action_path }}
+      working-directory: ${{ github.action_path }}/..
       run: bun install --frozen-lockfile --production --ignore-scripts
     - name: Reconcile
       shell: bash
-      working-directory: ${{ github.action_path }}
+      working-directory: ${{ github.action_path }}/..
       env:
         RECONCILE_TOKEN: ${{ inputs.token }}
         RECONCILE_RELEASE_BRANCH: ${{ inputs.release-branch }}
         RECONCILE_INTEGRATION_BRANCH: ${{ inputs.integration-branch }}
         RECONCILE_STABILIZATION_BRANCH: ${{ inputs.stabilization-branch }}
         RECONCILE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
-      run: bun --no-env-file src/main.ts
+      run: bun --no-env-file squash-reconcile/main.ts

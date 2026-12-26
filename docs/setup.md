@@ -1,6 +1,6 @@
 # Setup
 
-This page takes you from an ordinary repository to one that reconciles by itself. You do it once per repository, as its owner. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
+This page creates the GitHub App and adds the first action, [`squash-reconcile`](squash-reconcile.md), to a repository. You create the App once, and repeat the steps after it for each repository, as its owner. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
 
 ## Before you start
 
@@ -27,7 +27,7 @@ If the ruleset of `dev` has "Require branches to be up to date before merging", 
 
 ## 2. Install the App
 
-On the App's page, choose Install App, your account, Only select repositories, and your repository.
+On the App's page, choose Install App, your account, Only select repositories, and your repository. The same App serves every repository of the account: install it on each one, and give each its own environment.
 
 ## 3. Create the environment
 
@@ -55,55 +55,11 @@ Copy the workflow from the [README](../README.md#-how-do-i-install-it) to `.gith
 
 Keep it as a workflow of its own, so a failure here never holds up a release. The first run is the next push to `main` or `dev`.
 
-## Inputs
-
-| Input                  | Default | What it is                                                                          |
-| ---------------------- | ------- | ----------------------------------------------------------------------------------- |
-| `token`                | none    | The App's token, from the step before. Required                                     |
-| `release-branch`       | `main`  | The branch your releases go into                                                    |
-| `integration-branch`   | `dev`   | The branch your other pull requests go into                                         |
-| `stabilization-branch` | none    | The branch where a version is closed before its release, such as `next`             |
-| `skip-branches`        | none    | Branches of open pull requests that are never touched, one name or pattern per line |
-
-**With other branch names**, set the two inputs, and use the same names in the workflow's `on.push.branches`, in the environment and in the rulesets.
-
-**To skip branches**, write one pattern per line, in the syntax of [Bun.Glob](https://bun.com/docs/runtime/glob). `*` stops at a `/`, and `**` does not:
-
-```yaml
-skip-branches: |
-  bot/state
-  experiments/**
-```
-
-A pattern that starts with `!` means every branch except the ones it names, so `!main` skips nearly everything.
-
-## With a branch that closes a version
-
-Some projects squash `dev` into a third branch, such as `next`, to finish a version there while `dev` moves on to the one after it. The release then goes from `next` to `main`. To have the action bring the fixes of `next` into `dev` by itself:
-
-1. Give `next` the same ruleset as `dev`, with the App on its bypass list.
-2. Add `next` to the workflow's `on.push.branches` and to the branches of the `reconcile` environment.
-3. Set `stabilization-branch: next`.
-
-**With this on, the action changes files on `dev`.** Where both branches changed the same lines, those of `dev` stay, and the pull request that lost lines gets a comment ([how it works](how-it-works.md#after-a-push-to-the-branch-that-closes-a-version)).
-
-If your repository has files that must be built again or checked after a merge, add the Bash script `.github/squash-reconcile/after-merge.sh` to `dev`. The action finds it there and runs it in the merged files, and it stops at the first command that fails. What it changes becomes part of the merge, and nothing is pushed if it fails:
-
-```sh
-bun install --frozen-lockfile --ignore-scripts
-bun run build
-bun run check
-```
-
-Mark built files as `linguist-generated` in `.gitattributes`, so the comment leaves them out. Install the tools the script needs in a step before the action. In the script, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
-
-The script does not receive the token. But it runs your repository's code, and that of the packages the code installs, on the machine that holds it. So everyone who can merge into `next` or `dev` has to be someone you trust with the key.
-
 ## In an organization
 
 The steps are the same, with these differences:
 
-- **One App can serve many repositories.** Create it in the organization's settings, and install it on the repositories you choose. Each run still gets a token for its own repository only.
+- **The App belongs to the organization.** Create it in the organization's settings, and install it on the repositories you choose. Each run gets a token for its own repository only.
 - **Keep the key in each repository's `reconcile` environment.** An organization secret cannot be limited to branches, so a workflow on any branch could read it.
 - **The bypass can be in an organization ruleset**, if your plan has them. Look for Settings, Rules in your organization, because GitHub's pages disagree on which plans do ([one](https://docs.github.com/en/organizations/managing-organization-settings/creating-rulesets-for-repositories-in-your-organization), [the other](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)). A ruleset on each repository works as well.
 
@@ -114,20 +70,3 @@ The steps are the same, with these differences:
 If you are the only one who can merge, that adds no risk. Before you give someone else merge access, require an approving review on every pull request into `dev`. A review rule for certain files is not enough, because the workflow file is not the only one a job reads.
 
 **To replace the key**, when someone leaves or it may have leaked: generate a new one on the App's page, replace the `APP_PRIVATE_KEY` secret, then delete the old one. To stop the App at once, take it off the bypass list or uninstall it.
-
-## When a run fails
-
-| The message says                             | What to do                                                                                                                 |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| The token input is empty                     | The environment lacks a secret, or the job does not name `environment: reconcile`                                          |
-| The token is malformed                       | Check that `token` comes from the step that creates the App's token                                                        |
-| GitHub refused the push, always bypass actor | Add the App to the bypass list of `dev`, on "Always allow" ([step 4](#4-let-the-app-push-to-dev))                          |
-| not the merge of exactly one pull request    | Something other than one pull request from `dev` moved `main`. Bring `main` into `dev` yourself, with a pull request       |
-| differs from the tree of the released head   | `main` has something `dev` never had, such as a fix made there directly. Bring it into `dev` yourself, with a pull request |
-| not a push to `main` or `dev`                | The workflow runs for another branch, or the inputs name other branches than `on.push.branches`                            |
-| after-merge.sh failed                        | Merge `next` into a branch of `dev`, fix what the message shows, and open a pull request into `dev`                        |
-| not the squash of a pull request into it     | Someone pushed to `next` without a pull request. Bring that commit into `dev` yourself, with a pull request                |
-| is not a protected branch                    | Add a ruleset to both branches first                                                                                       |
-| is not a plain branch name                   | Use a branch name with only letters, digits, `.`, `_`, `-` and `/`, up to 200 characters                                   |
-
-Running a failed run on `main` again uses the same version of the action. If the action itself had the defect, update it on `dev`: the push to `dev` that brings the new version also repairs `main`.

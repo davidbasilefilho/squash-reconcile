@@ -1,6 +1,6 @@
 # Development
 
-This page is for working on Squash Reconcile itself: setting up a clone, running the checks and getting a change released. The rules every change follows are in [AGENTS.md](../AGENTS.md).
+This page is for working on Worker App itself: setting up a clone, running the checks and getting a change released. The rules every change follows are in [AGENTS.md](../AGENTS.md).
 
 ## Start here
 
@@ -21,7 +21,7 @@ After that, a normal change goes like this:
 
 ## The stack
 
-The action is a composite GitHub Action written in TypeScript. [Bun](https://bun.sh) runs it with no build step, and also checks the types, lints, formats and runs the tests. [Effect](https://effect.website) handles effects, errors and the validation of data. [mise](https://mise.jdx.dev) installs the tools and holds the commands, [hk](https://hk.jdx.dev) runs the Git hooks, and [arbitre](https://github.com/jdx/arbitre) checks the workflows.
+Each action is a composite GitHub Action written in TypeScript. [Bun](https://bun.sh) runs it with no build step, and also checks the types, lints, formats and runs the tests. [Effect](https://effect.website) handles effects, errors and the validation of data. [mise](https://mise.jdx.dev) installs the tools and holds the commands, [hk](https://hk.jdx.dev) runs the Git hooks, and [arbitre](https://github.com/jdx/arbitre) checks the workflows.
 
 ## Commands
 
@@ -42,15 +42,20 @@ The action is a composite GitHub Action written in TypeScript. [Bun](https://bun
 ## Layout
 
 ```text
-action.yml          what a repository that uses the action calls
-src/main.ts         the entry point
-src/reconcile.ts    what a run decides and does
-src/git.ts          the Git commands
-src/github.ts       the requests to GitHub
-bench/              the measurements of a run
-scripts/            the check of commit and pull request titles
-tests/              the checks of the action's file, the package and the README
+squash-reconcile/        an action, with the name a repository calls it by
+  action.yml             its inputs and steps
+  main.ts                the entry point
+  reconcile.ts           what a run decides and does
+src/                     what the actions share
+  git.ts                 the Git commands
+  github.ts              the requests to GitHub
+bench/                   the measurements of a run
+scripts/                 the check of commit and pull request titles
+tests/                   the checks of the actions' files, the package and the README
+docs/                    the setup, and one page for each action
 ```
+
+A new action gets a folder of its own beside `squash-reconcile/`, a page in `docs/` and a row in the README's table. It has to be of use to any repository: what only one repository needs stays in that repository.
 
 The tests of a run build real Git repositories in a temporary folder and use a stand-in for GitHub, so they need no network and no token.
 
@@ -69,11 +74,11 @@ The scope is optional, and comes from the list in `scripts/commit-title.ts`. A G
 
 ## Checks on a pull request
 
-| Check          | What it proves                                                                                     |
-| -------------- | -------------------------------------------------------------------------------------------------- |
-| `branch-model` | The title is right, and a pull request into `main` comes from the current `dev`                    |
-| `check`        | `mise run verify` passes, and the version is newer than the one on `main`                          |
-| `action`       | The action installs and starts as it does in a repository that uses it. It sends nothing to GitHub |
+| Check          | What it proves                                                                                      |
+| -------------- | --------------------------------------------------------------------------------------------------- |
+| `branch-model` | The title is right, and a pull request into `main` comes from the current `dev`                     |
+| `check`        | `mise run verify` passes, and the version is newer than the one on `main`                           |
+| `action`       | Each action installs and starts as it does in a repository that uses it. It sends nothing to GitHub |
 
 Pushes to `dev` and `main` run `check` and `action` again before anything is published.
 
@@ -82,11 +87,11 @@ Pushes to `dev` and `main` run `check` and `action` again before anything is pub
 Versions are `0.X.Y`, and the version is only in `package.json`. The first pull request after a release raises it with `mise run bump:patch` or `mise run bump:minor`, because every change must carry a version newer than the one on `main`.
 
 - **A push to `dev`** publishes a pre-release, such as `v0.1.0-dev.2026-12-26.15-30-00.g1a2b3c4`.
-- **A push to `main`** publishes the release, such as `v0.1.0`. To make one, open a pull request from `dev` into `main` titled `:tada: release: Squash Reconcile 0.1.0`.
+- **A push to `main`** publishes the release, such as `v0.1.0`. To make one, open a pull request from `dev` into `main` titled `:tada: release: Worker App 0.1.0`.
 
 Both publish only from a protected branch. Running a workflow again changes nothing that is already published, and a version is never replaced: a fix takes a new one.
 
-This repository uses its own action to keep `main` and `dev` together (`.github/workflows/reconcile.yml`). Until the [setup](setup.md) is done here, a run on `dev` only warns and a run on `main` fails.
+This repository uses `squash-reconcile` to keep `main` and `dev` together (`.github/workflows/reconcile.yml`). Until the [setup](setup.md) is done here, a run on `dev` only warns and a run on `main` fails.
 
 ## Dependencies
 
