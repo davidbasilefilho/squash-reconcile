@@ -1,47 +1,50 @@
 # How it works
 
-Every pull request ends as a squash, so after a squash the integration branch (`dev` here) and the open pull request branches hold history the squash commit does not, and Git sees conflicts that are not real. The action runs on every push to the release branch (`main` here) and to `dev`. It reads the current heads of the branches and the open pull requests, not the event, so a rerun, a skipped run and two quick merges converge on the same result. The workflow in the README queues runs per branch and never cancels them; GitHub keeps only the newest pending run of a group, which loses nothing for that reason, and the two branches have separate groups so a `dev` run never replaces a pending `main` run.
+This page explains what the action does after each push, what it refuses to do, and what a run costs. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
 
-## After a squash into `main`
+## The problem
 
-When `main` is not an ancestor of `dev`:
+A squash turns a pull request into one new commit. The files are right, but Git does not know that the new commit holds the old ones. The next time the two branches meet, Git compares them from a point far in the past and reports conflicts in changes that are already merged.
 
-1. It finds the one merged pull request from `dev` into `main` whose merge commit is the head of `main`, and requires `main`'s tree to equal the tree of that pull request's head, the `dev` commit that was released, and that commit to be in `dev`'s history. If either fails, the run fails and a person reconciles; `-s ours` is never used blindly.
-2. It records a merge of `main` onto the current `dev` that keeps `dev`'s tree, the commit `git merge -s ours` would make, and checks that the result has `dev`'s tree and that `git merge-tree --write-tree` of `dev` and that commit yields exactly `dev`'s tree, so what is pushed cannot revert or add content.
-3. It pushes the commit to `dev` with the App token, which the `dev` ruleset lets through as a bypass actor, only as a fast-forward of the `dev` it was built on and only while `dev` is still exactly that commit: the push carries a lease (`--force-with-lease=refs/heads/dev:<that commit>`), so GitHub updates the branch only if it has not moved in either direction, and the commit must descend from it, so nothing is ever overwritten. No pull request is opened, and no required check waits on a commit whose tree already passed them.
-4. If `dev` moved after it was read, forward or back, the push is refused and the merge is decided again on the new `dev`, with every check above, up to three attempts, after which the run fails.
-5. A run that finds `main` already in `dev` does nothing.
+The action fixes that by recording a merge, so Git knows the two sides are connected. It runs after every push to `main` and `dev`, and looks at the branches as they are at that moment, not at the event. Running it again, or missing a run, ends in the same result.
 
-The commit is titled `chore: reconcile main into dev after the release squash (#N)` and authored as `github-actions[bot]`; the App's token makes the push. The push starts `dev`'s workflows, this one included, which finds `main` already in `dev` and updates the open pull requests.
+## After a release
 
-## After any push to `dev`
+A release squashes `dev` into `main`. The action then puts `main` into `dev` with a merge that changes no file, the same commit `git merge -s ours` makes. It does so only when it can prove that nothing is lost:
 
-The run first does the same as a run on `main` when `main` is not an ancestor of `dev`, with every guard above, and then updates the open pull requests. This heals a failed `main` run with `dev`'s pinned version of the action, which a rerun on `main` cannot do. Both steps run even when the first fails, and the run fails if either did, so a green `dev` run means `main` is in `dev`.
+1. The head of `main` must be the squash of exactly one pull request from `dev`. Its files must equal those of that pull request, and that commit must still be in `dev`'s history. If not, the run fails and a person decides.
+2. It makes the merge and checks that `dev`'s files stay the same.
+3. It pushes only if `dev` is still the commit the merge was made on. If `dev` moved meanwhile, it starts again, three attempts at most.
 
-## Updating the open pull requests
+It opens no pull request. The commit is titled `chore: reconcile main into dev after the release squash (#N)`, its author is `github-actions[bot]`, and the App makes the push, so `dev`'s own workflows start as usual.
 
-For each open pull request whose base is `dev` and whose branch is in the same repository. Forks, other bases, the two long-lived branches, branch names that are not plain (letters, digits, `.`, `_`, `-` and `/`) and branches matching `skip-branches` are left alone.
+## After a push to `dev`
 
-- A branch that already holds `dev` is left alone.
-- `dev` is merged into the branch when that is clean, with a normal merge commit, pushed with the same lease: only while the branch is still the commit the merge was built on, so a commit the author pushed, or removed, meanwhile is never lost or brought back. The pull request is read again before the push, so a pull request that changes during the run is decided again or left alone. The App token starts the pull request's own checks on that push.
-- When the merge conflicts, `-s ours` is used only if every commit `dev` gained since the branch diverged is a content-free merge or the exact squash of a merged pull request whose head the branch already contains: the squash commit's tree equals Git's own merge of that head onto the squash's parent. This is the case of a pull request stacked on one that has since been squashed. The branch keeps its tree, and its later squash carries only its own changes.
-- Otherwise the branch is untouched and the pull request gets one comment naming the conflicting files. The comment lists at most 30 paths, each cut to 200 characters, so it stays far below GitHub's 65536-character limit. It ends with a hidden marker derived from the file list and the branch tip, so a rerun does not post it twice, while a branch the author pushed to that conflicts again gets a new comment.
+It first repeats the step above if `main` is not in `dev` yet, so a run that failed on `main` heals here. Then it looks at every open pull request into `dev` whose branch is in the same repository:
 
-A pull request that cannot be updated for another reason is reported in the log and fails the run once the others are handled.
+- **It merges cleanly.** The branch is left alone. Updating it would only start its checks again.
+- **It merges cleanly, but holds commits that were already squashed.** `dev` is merged into the branch, so the pull request shows only its own changes.
+- **It conflicts only because of commits that were already squashed.** The branch's files stay and the conflict is gone. This is the usual case of a pull request built on top of another one. The action accepts it only when everything `dev` gained is either the exact squash of a pull request the branch already holds, or a merge that changed nothing.
+- **It has a real conflict.** The branch is left alone, and the pull request gets one comment that names the files, 30 at most. A new run does not repeat it. If you push to the branch and it conflicts again, you get a new comment.
 
-## What runs with the token
+Pull requests from forks, into other branches, or from a branch that matches `skip-branches` are left alone. So are branches whose names have unusual characters: only letters, digits, `.`, `_`, `-` and `/` are accepted.
 
-- The action runs its own code from the commit the workflow pins, in its own folder, with its own locked dependencies installed without scripts. It never runs from the workspace, so a `bunfig.toml`, `.env` or `node_modules` of the repository cannot configure it.
-- It merges in a fresh, empty clone under the runner's temporary folder, removed afterwards, and computes every merge from Git's objects alone (`git merge-tree` and `git commit-tree`, the same merge algorithm as `git merge`), so nothing is checked out and the clone's work tree stays empty; only Git's own object database is written.
-- Git authenticates with an HTTP header scoped to `github.com` that only the fetch and push commands receive. Local commands (merge-tree, commit-tree, rev-parse) run without the credential, with hooks, user and system configuration and signing turned off, and the raw token is in the environment of no Git command. The token and its header are masked in the log.
-- Everything read from GitHub is decoded with a schema that checks every field it uses, and branch names from pull requests and inputs are checked before they reach Git.
-- It refuses to run for a branch GitHub reports as unprotected (`GITHUB_REF_PROTECTED` set to `false`).
+If one pull request cannot be updated for another reason, the others are still handled, and the run fails at the end and names it.
 
-## How much a run costs
+## What keeps it safe
 
-A run makes as few round trips to GitHub as it can. It fetches every branch it needs in one fetch, the long-lived branches and the branches of every pull request it may update, and fetches a branch again only after a push showed that it moved. It reads the merged pull requests only when a conflict needs them. Measured with `bun run bench` against a local remote (the round trips stand for network latency on GitHub):
+- **It never forces a push over someone's work.** Every push only adds commits, and GitHub accepts it only while the branch is still the commit the merge was made on (`--force-with-lease` with that exact commit). A commit pushed or removed meanwhile is neither lost nor brought back.
+- **It runs only its own code.** The program and its dependencies come from the commit your workflow names, and install without scripts. It works in its own folder, so a `bunfig.toml`, `.env` or `node_modules` of your repository cannot change it.
+- **It never opens your files.** Merges are computed from Git's own data (`git merge-tree` and `git commit-tree`) in an empty clone, which is deleted afterwards.
+- **The token goes only where it is needed.** Only `git fetch` and `git push` receive it, for `github.com` alone, and it is hidden in the log. Hooks and the machine's own Git settings are off.
+- **It checks what it reads.** Answers from GitHub, branch names and inputs are validated before they are used.
+- **It refuses unprotected branches.** If GitHub says the branch that was pushed is not protected, the run stops.
 
-| Scenario                                                      | Fetches and pushes | Git commands | API calls |
-| ------------------------------------------------------------- | ------------------ | ------------ | --------- |
-| Reconcile after a release                                     | 2                  | 16           | 1         |
-| Push to `dev` with five open pull requests that merge cleanly | 6                  | 36           | 6         |
+## What a run costs
+
+It fetches every branch it needs at once, and again only when a push shows that a branch moved. These numbers come from `mise run bench`, against a repository on the same machine:
+
+| Run                                                       | Fetches and pushes | Git commands | Requests to GitHub |
+| --------------------------------------------------------- | ------------------ | ------------ | ------------------ |
+| After a release                                           | 2                  | 16           | 1                  |
+| After a push to `dev`, with 5 pull requests that are fine | 1                  | 31           | 2                  |

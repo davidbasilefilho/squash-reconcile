@@ -1,11 +1,39 @@
 # Contributing
 
-- `bun run check` must pass: type-check (tsrs), lint (Oxlint, type-aware), format check (Oxfmt) and tests (`bun test`). Format with `bun run format`. `bun run bench` measures a run's round trips, Git commands and API calls; keep them from growing.
-- Use Effect for effects and errors, with tagged errors. Decode every value read from GitHub with Effect Schema before using it. Call `Effect.runPromise` only in `src/main.ts`.
-- Prefer Bun APIs and the Bun Shell `$` over Node equivalents.
-- Write JSDoc on every exported function, type and interface.
-- The action's safety rests on its guards: the content-free check before every push to the integration branch, pushes that only fast-forward the exact commit a merge was built on (the lease), merges computed without a work tree, branch names checked before they reach Git, the token only in the scoped header of fetch and push, and a fresh clone outside the action's folder. A change that touches one of them needs a test that fails without it.
-- Dependency ranges are zeroed carets (`^1.0.0`, `^0.4.0`); `tests/package.test.ts` checks them. Pin every external action to a full commit SHA with a `# vX.Y.Z` comment.
-- The version lives in `package.json` only, is ZeroVer (`0.Y.Z`) and must be greater than `main`'s on every pull request.
-- Branches: pull requests go into `dev` and merge by squash; `dev` is released into `main` by squash. Commits and pull request titles follow Conventional Commits, in English.
-- Keep `README.md` to its six sections, in order: `# Squash Reconcile`, `## How do I install it?`, `## Why Squash Reconcile?`, `## Development`, `## Special thanks`, `## License`. Detail goes in `docs/`.
+The rules every change follows. [docs/development.md](docs/development.md) explains the commands and how a release is made.
+
+## The principle
+
+Squash Reconcile is for people first and agents second, and has to work well for both. The history, the code and the docs read as a person wrote them, and a person can follow them without knowing which tool made them.
+
+Do the same thing the same way everywhere, so that when two things differ, the difference means something. Before you add something, look at how the repository already does it.
+
+## Safety
+
+The action holds a key that can push to a protected branch, so its safety rests on these guards. A change that touches one needs a test that fails without it.
+
+- The merge pushed to the integration branch changes no file.
+- A push only adds commits, and only while the branch is still the commit the merge was made on (the lease).
+- Merges run without a work tree, in a new clone outside the action's folder.
+- Branch names are checked before they reach Git.
+- Only fetch and push receive the token.
+
+## Code
+
+- Use Effect for effects and errors, with tagged errors, and call `Effect.runPromise` only at an entry point. Decode everything read from GitHub with Effect Schema before using it.
+- Prefer Bun's APIs and the Bun Shell `$` to Node's.
+- Write JSDoc on everything exported. Open with what it does for its caller.
+- Add a test only for a failure that matters and that no other test would catch. Name it as a short sentence about behavior.
+- Keep the round trips and requests of a run from growing (`mise run bench`).
+
+## Done
+
+- Done means `mise run verify` passes.
+- Titles of commits and pull requests follow [this grammar](docs/development.md#titles), in English. Write as the author, about what the change does and why.
+- Pull requests go into `dev` and merge by squash. Only `dev` is released into `main`.
+- The version is in `package.json` only, is `0.X.Y`, and changes through `mise run bump:patch` or `bump:minor`.
+- Dependencies use zeroed carets (`^1.0.0`, `^0.4.0`), and external actions a full commit SHA with a `# vX.Y.Z` comment.
+
+## The README
+
+Keep its sections and their order, which `tests/readme.test.ts` checks: the pitch, `## 📦 How do I install it?`, `## 💡 Why Squash Reconcile?`, `## 🔧 Development`, `## ❤️ Special thanks` and `## 📄 License`. An emoji marks a section heading only. Write it for someone who has never seen the project, and put the detail in `docs/`.

@@ -1,20 +1,25 @@
+<div align="center">
+
 # Squash Reconcile
 
-Squash Reconcile is a GitHub Action for repositories that merge everything by squash through two long-lived branches: pull requests squash into an integration branch (`dev`), and the integration branch squashes into a release branch (`main`). Squashes leave history behind that Git reads as conflicts, so the next release pull request and every open pull request soon show conflicts in changes that are already merged.
+Merge everything by squash, without the conflicts it leaves behind.
 
-After each squash the action puts the history back, without changing a single file:
+[Install](#-how-do-i-install-it) · [Setup](docs/setup.md) · [How it works](docs/how-it-works.md)
 
-- After a squash into the release branch, it pushes a content-free merge of the release branch onto the integration branch, so the next release pull request diffs cleanly. No pull request, no manual step.
-- After a squash into the integration branch, it brings every open pull request into it up to date, and comments once on a pull request whose conflict is real and needs a person.
+</div>
 
-## How do I install it?
+Squash Reconcile is a GitHub Action for repositories where pull requests squash into `dev`, and `dev` squashes into `main`. A squash makes a new commit that Git does not connect to the ones it came from, so the next release shows conflicts in changes that are already merged.
 
-You need a GitHub App of your own, because the push to the integration branch has to bypass its ruleset and start your checks, which the workflow's `GITHUB_TOKEN` cannot do. Setting it up takes a few minutes, once per repository, and [docs/setup.md](docs/setup.md) walks through it:
+After each squash, the action connects the history again. It never changes what is in your files on `dev`, and when a conflict is real it tells you and leaves the decision to you.
 
-1. Create a GitHub App with Contents, Pull requests and Workflows set to Read and write, no webhook, and install it on the repository.
-2. Create an environment named `reconcile`, limited to the two branches, with the secrets `APP_CLIENT_ID` and `APP_PRIVATE_KEY`.
-3. Add the App to the integration branch's ruleset as an always-allowed bypass actor.
-4. Add this workflow as `.github/workflows/reconcile.yml`, with the branch names you use:
+## 📦 How do I install it?
+
+It takes a few minutes, once per repository. You need a GitHub App of your own, because the workflow's built-in token cannot push to a protected `dev`.
+
+1. Create a GitHub App that can write Contents, Pull requests and Workflows, and install it on your repository.
+2. Create an environment named `reconcile` that only `main` and `dev` can use, and put the App's `APP_CLIENT_ID` and `APP_PRIVATE_KEY` in its secrets.
+3. Allow the App to bypass the ruleset of `dev`.
+4. Add this file as `.github/workflows/reconcile.yml`:
 
 ```yaml
 name: Reconcile
@@ -39,7 +44,7 @@ jobs:
     steps:
       - name: Mint the GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -50,39 +55,58 @@ jobs:
         uses: davidbasilefilho/squash-reconcile@<full commit SHA> # v0.1.0
         with:
           token: ${{ steps.app-token.outputs.token }}
-          release-branch: main
-          integration-branch: dev
 ```
 
-Pin the action to a full commit SHA, as for any action that receives a token. The inputs are listed in [docs/setup.md](docs/setup.md#inputs). In an organization, one App owned by the organization can serve many repositories and the bypass can live in an organization ruleset, but the key stays in each repository's `reconcile` environment, because an organization secret cannot be limited to branches: [docs/setup.md](docs/setup.md#in-an-organization) has the details.
+Replace `<full commit SHA>` with the commit of the [release](https://github.com/davidbasilefilho/squash-reconcile/releases) you want. The [setup guide](docs/setup.md) shows where each setting is, and how to use other branch names or skip branches.
 
-## Why Squash Reconcile?
+### With your agent
 
-- **Squash only, with no conflicts left behind.** Each branch keeps one commit per pull request, and neither the release pull request nor the open pull requests drift into conflicts that are not real.
-- **It never changes content.** The merge it pushes to the integration branch must have exactly that branch's tree, checked against Git's own merge right before the push, so nothing can be reverted or added. Every push is a fast-forward made only while the branch is still the commit the merge was built on, so a commit pushed or removed meanwhile is never lost or brought back.
-- **It refuses rather than guesses.** A release branch that holds content the integration branch never had, a head that is not the merge of exactly one release pull request, or a conflict the squash did not cause stops the run, or gets one comment, for a person to decide.
-- **Reruns are safe.** It reads the current branch heads and pull requests, not the event, so a rerun, a skipped run or two quick merges end in the same state.
-- **Your repository's files never run with the key.** The action runs its own pinned code, clones into a temporary folder and computes merges from Git's objects without writing any branch's files, so no file on a branch can change the program that holds the token.
-- **Few round trips.** One fetch brings every branch a run needs, so a push to `dev` with five open pull requests costs six fetches and pushes and six API calls. [How it works](docs/how-it-works.md) has the details and the guards.
-- **Any branch names.** `main` and `dev` are only the defaults, and branches you never want touched can be skipped with globs.
+Or paste this into your coding agent. It does what it can and tells you which steps are yours.
 
-## Development
+```text
+Set up Squash Reconcile in this repository.
 
-The action is TypeScript run by [Bun](https://bun.sh), written with [Effect](https://effect.website). The contributing rules are in [AGENTS.md](AGENTS.md).
+Read docs/setup.md of the latest release of
+https://github.com/davidbasilefilho/squash-reconcile and follow it.
+
+Add the workflow on a branch, pinned to the full commit SHA of that
+release, and open a pull request. Ask me before you change a ruleset,
+an environment or any other repository setting. Never ask me to paste
+the App's private key in the chat: tell me where to save it.
+
+Report what you verified and what is left for me to do.
+```
+
+## 💡 Why Squash Reconcile?
+
+- **Releases without false conflicts.** After a release, `main` goes back into `dev` with a merge that changes no file. You open no pull request and do nothing by hand.
+
+- **Your open pull requests stay mergeable.** One built on work that was already squashed is brought up to date. One that merges cleanly is left alone, so its checks do not run again.
+
+- **It asks when it matters.** A real conflict gets one comment that names the files, and the branch stays as you left it. When `main` has something `dev` never had, the run stops and says so.
+
+- **Nobody's commit is lost.** It never overwrites a branch. If someone pushes while it works, it starts again from the new commit.
+
+- **Your key stays out of reach.** The action runs only its own code, and no file from a branch can change the program that holds the token ([what it trusts](docs/setup.md#what-you-trust-with-it)).
+
+- **Safe to run again.** It looks at the branches as they are now, so a repeated run or two quick merges end in the same place.
+
+## 🔧 Development
+
+The contributing rules are in [AGENTS.md](AGENTS.md). The commands, the checks and how a release is made are in [docs/development.md](docs/development.md).
 
 ```sh
+mise trust && mise install
 bun install --frozen-lockfile
-bun run check   # type-check (tsrs), lint (Oxlint), format check (Oxfmt) and tests
+mise run verify
 ```
 
-Pull requests go into `dev` and merge by squash, and `dev` is released into `main`. Commits and pull request titles follow Conventional Commits, and the version in `package.json` is ZeroVer and grows with every release.
+## ❤️ Special thanks
 
-## Special thanks
-
-- [HolyAgent](https://github.com/davidbasilefilho/holyagent), where this reconcile was first written and is still used.
+- [HolyAgent](https://github.com/davidbasilefilho/holyagent), where this was first written and is still used.
 - [actions/create-github-app-token](https://github.com/actions/create-github-app-token) and [oven-sh/setup-bun](https://github.com/oven-sh/setup-bun), the actions it builds on.
-- [Effect](https://effect.website) and [Bun](https://bun.sh), the software it runs on, and [Oxc](https://oxc.rs) and [tsrs](https://github.com/oxc-project/tsrs), the tools that check it.
+- [Effect](https://effect.website), [Bun](https://bun.sh), [mise](https://mise.jdx.dev), [hk](https://hk.jdx.dev) and [arbitre](https://github.com/jdx/arbitre), the software it is built with.
 
-## License
+## 📄 License
 
 Squash Reconcile is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
