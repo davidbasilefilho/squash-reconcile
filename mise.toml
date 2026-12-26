@@ -1,0 +1,71 @@
+[tools]
+# Bun is the runtime, package manager, test runner, type checker, linter and formatter; the check,
+# lint and fmt commands arrived in 1.5, which mise.lock records.
+bun = "1"
+hk = "2"
+# Checks the GitHub Actions workflows; the `lint:workflows` task runs it.
+arbitre = "3"
+
+[settings]
+# mise.lock records what the ranges above resolved to, as bun.lock does for package.json.
+lockfile = true
+# The platforms the tools are locked for: CI runs on the first, and the second is for development.
+lockfile_platforms = ["linux-x64", "macos-arm64"]
+
+[tasks.prepare]
+description = "Install the git hooks"
+run = "hk install --mise"
+
+# Bun's own toolchain does the type check, the lint and the formatting. package.json has scripts with
+# the same names that delegate here, and a script wins over the built-in command, so every task
+# passes --no-script to reach the built-in.
+
+[tasks.check]
+description = "Type-check the repository with bun check"
+run = "bun check --no-script"
+
+[tasks.lint]
+description = "Lint the repository with bun lint and its type-aware rules, without fixing"
+run = "bun lint --no-script"
+
+[tasks."lint:fix"]
+description = "Lint the repository and write fixes (extra arguments go to bun lint)"
+run = "bun lint --no-script --fix"
+
+[tasks."lint:workflows"]
+# shellcheck and pyflakes are off because they are not tools of this file: with them the result would
+# depend on what the machine has installed.
+description = "Check the GitHub Actions workflows with arbitre"
+run = "arbitre --shellcheck= --pyflakes="
+
+[tasks.fmt]
+description = "Format the repository in place with bun fmt (extra arguments go to it)"
+run = "bun fmt --no-script"
+
+[tasks."fmt:check"]
+description = "Check formatting with bun fmt, without writing"
+run = "bun fmt --no-script --check"
+
+[tasks.test]
+# Most tests build real Git repositories, which takes longer than Bun's 5 second default on a slow
+# runner.
+description = "Run the test suite"
+run = "bun test --timeout 30000 --parallel"
+
+[tasks.verify]
+description = "Run every read-only gate: check, lint, lint:workflows, fmt:check and test"
+depends = ["check", "lint", "lint:workflows", "fmt:check", "test"]
+
+[tasks.bench]
+description = "Measure the round trips, Git commands and API calls of a run"
+run = "bun bench/run.ts"
+
+# The version is ZeroVer (0.X.Y) and lives in package.json only.
+
+[tasks."bump:minor"]
+description = "Bump the minor version in package.json (0.X.Y to 0.(X+1).0)"
+run = "bun pm version minor --no-git-tag-version"
+
+[tasks."bump:patch"]
+description = "Bump the patch version in package.json (0.X.Y to 0.X.(Y+1))"
+run = "bun pm version patch --no-git-tag-version"
