@@ -10,7 +10,7 @@ You need:
 - **Squash as the only merge method.** In Settings, General, Pull Requests, turn off "Allow merge commits" and "Allow rebase merging".
 - **Environments and rulesets in your plan.** Public repositories have both on every plan. A private repository needs GitHub Pro, Team or Enterprise ([GitHub's page on environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)).
 - **github.com.** GitHub Enterprise Server is not supported.
-- **Git 2.38 or newer on the runner.** `ubuntu-latest` has it.
+- **Git 2.38 or newer on the runner**, or 2.43 with a branch that closes a version. `ubuntu-latest` has both.
 
 If the ruleset of `dev` has "Require branches to be up to date before merging", consider turning it off. The action leaves alone a pull request that already merges cleanly, so with that rule you still update those by hand.
 
@@ -100,7 +100,7 @@ after-merge: |
 
 Mark built files as `linguist-generated` in `.gitattributes`, so the comment leaves them out. Install the tools the command needs in a step before the action. In the command, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
 
-The command does not receive the token. But it runs your repository's code on the machine that holds it, so everyone who can merge into `next` or `dev` has to be someone you trust with the key.
+The command does not receive the token. But it runs your repository's code, and that of the packages the code installs, on the machine that holds it. So everyone who can merge into `next` or `dev` has to be someone you trust with the key.
 
 ## In an organization
 

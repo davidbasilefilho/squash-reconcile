@@ -353,7 +353,7 @@ const bringCommit = (
         )
       return { tip: yield* mergeOurs(repo, tip, commit, message), brought: undefined }
     }
-    const merged = yield* merge(repo, tip, commit, message)
+    const merged = yield* merge(repo, tip, commit, message, { followFolders: true })
     return merged._tag === "Merged"
       ? { tip: merged.commit, brought: { number: pull.number, files: [] } }
       : {
@@ -361,6 +361,12 @@ const bringCommit = (
           brought: { number: pull.number, files: merged.files },
         }
   })
+
+/**
+ * What the after-merge command never gets: the action's own inputs, and the files through which a
+ * step changes the environment of the steps after it.
+ */
+const withheld = /^(RECONCILE_.*|GITHUB_(ENV|PATH|OUTPUT|STATE))$/
 
 /**
  * Runs the after-merge command on the files of `merged` and returns the merge with what the command
@@ -377,7 +383,7 @@ const finishMerge = (ctx: Context, command: string, merged: string, target: stri
       Effect.gen(function* () {
         yield* checkOutIn(ctx.repo, dir, merged, target)
         const env = Object.fromEntries(
-          Object.entries(process.env).filter(([name]) => !name.startsWith("RECONCILE_")),
+          Object.entries(process.env).filter(([name]) => !withheld.test(name)),
         )
         const result = yield* Effect.tryPromise({
           try: () =>
@@ -451,6 +457,13 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
         yield* Console.log(`${stabilization} ${head} is already an ancestor of ${integration}`)
         return { _tag: "AlreadyReconciled" } as const satisfies StabilizationOutcome
       }
+
+      // GitHub vouches only for the branch that was pushed. An open branch here would let anyone who
+      // can write to the repository put files on the integration branch without its rules.
+      if (!(yield* ctx.api.isProtected(stabilization)))
+        return yield* fail(
+          `${stabilization} is not a protected branch; protect every long-lived branch before running the reconcile (${setupDocs})`,
+        )
 
       const range = `${target}..${head}`
       const commits = yield* gitOut(repo, ["rev-list", "--first-parent", "--reverse", range])
@@ -1017,7 +1030,7 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     const mode: Mode | undefined =
       ref === `refs/heads/${release}`
         ? "release"
-        : ref === `refs/heads/${integration}` || ref === `refs/heads/${stabilization}`
+        : releaseSources(branches).some((branch) => ref === `refs/heads/${branch}`)
           ? "integration"
           : undefined
     if (mode === undefined)

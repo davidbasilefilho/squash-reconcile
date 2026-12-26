@@ -28,6 +28,8 @@ export interface GitRepo {
 export interface GitResult {
   readonly code: number
   readonly stdout: string
+  /** `stdout` as Git wrote it, for file names that are not UTF-8. */
+  readonly bytes: Uint8Array
   readonly stderr: string
 }
 
@@ -110,16 +112,22 @@ export const git = (repo: GitRepo, args: ReadonlyArray<string>) => run(repo.dir,
 const remoteGit = (repo: GitRepo, args: ReadonlyArray<string>) =>
   run(repo.dir, repo.auth ?? repo.env, args)
 
-const run = (dir: string, env: Readonly<Record<string, string>>, args: ReadonlyArray<string>) =>
+const run = (
+  dir: string,
+  env: Readonly<Record<string, string>>,
+  args: ReadonlyArray<string>,
+  input: Uint8Array = new Uint8Array(),
+) =>
   Effect.tryPromise({
     try: async (): Promise<GitResult> => {
-      const result = await $`git -C ${dir} ${args}`
+      const result = await $`git -C ${dir} ${args} < ${input}`
         .env({ ...inherited(), ...env })
         .quiet()
         .nothrow()
       return {
         code: result.exitCode,
         stdout: result.stdout.toString(),
+        bytes: result.stdout,
         stderr: result.stderr.toString(),
       }
     },
@@ -243,14 +251,31 @@ export type MergeResult =
   | { readonly _tag: "Conflict"; readonly files: ReadonlyArray<string> }
 
 /**
+ * The path a conflict is about. Where one side has a file and the other a folder or a link, Git
+ * lists the file as `<path>~<commit>`, a name that neither side has.
+ */
+const ownPath = (path: string, ours: string, theirs: string) =>
+  path.replace(new RegExp(`~(?:${ours}|${theirs})(?:_\\d+)?$`), "")
+
+/**
  * Merges `theirs` into `ours` with a merge commit whose parents are `ours` then `theirs`, without a
  * work tree: `git merge-tree` computes the result with the same merge algorithm as `git merge`, and
  * `git commit-tree` records it. Nothing is checked out: the clone's work tree stays empty. A
- * conflict names the conflicting paths; any other failure is an error.
+ * conflict names the conflicting paths; any other failure is an error. A file that one side added
+ * to a folder the other renamed is a conflict too, as in `git merge`, unless `followFolders` moves
+ * it to the new folder.
  */
-export const merge = (repo: GitRepo, ours: string, theirs: string, message: string) =>
+export const merge = (
+  repo: GitRepo,
+  ours: string,
+  theirs: string,
+  message: string,
+  { followFolders = false } = {},
+) =>
   Effect.gen(function* () {
     const result = yield* git(repo, [
+      "-c",
+      `merge.directoryRenames=${followFolders ? "true" : "conflict"}`,
       "merge-tree",
       "--write-tree",
       "--name-only",
@@ -261,7 +286,8 @@ export const merge = (repo: GitRepo, ours: string, theirs: string, message: stri
     ])
     const [tree, ...rest] = result.stdout.split("\0")
     if (result.code === 1) {
-      const files = [...new Set(rest.filter((file) => file !== ""))]
+      const paths = rest.filter((file) => file !== "")
+      const files = [...new Set(paths.map((path) => ownPath(path, ours, theirs)))]
       if (files.length > 0) return { _tag: "Conflict", files } as const
     }
     if (result.code !== 0 || tree === undefined || !fullSha.test(tree))
@@ -279,12 +305,23 @@ const withIndex = (repo: GitRepo, name: string): GitRepo => ({
 
 /**
  * Merges `theirs` into `ours` like `merge`, but never conflicts: `ours` stays wherever the two
- * changed the same lines, or one deleted what the other changed. Everything else merges as usual.
+ * changed the same lines, one deleted what the other changed, or one put a folder or a link where
+ * the other has a file. Everything else merges as usual, with `followFolders`.
  */
 export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, message: string) =>
   Effect.gen(function* () {
-    const args = ["merge-tree", "--write-tree", "--no-messages", "-z", "-X", "ours", ours, theirs]
-    const result = yield* git(repo, args)
+    const result = yield* git(repo, [
+      "-c",
+      "merge.directoryRenames=true",
+      "merge-tree",
+      "--write-tree",
+      "--no-messages",
+      "-z",
+      "-X",
+      "ours",
+      ours,
+      theirs,
+    ])
     const [tree, ...entries] = result.stdout.split("\0")
     if ((result.code !== 0 && result.code !== 1) || tree === undefined || !fullSha.test(tree))
       return yield* new GitError({
@@ -294,25 +331,28 @@ export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, mes
 
     // What the option cannot settle: a file that only one side still has, or that both renamed. Each
     // entry is "<mode> <object> <stage>\t<path>", and stage 2 is the file as `ours` has it.
-    const kept = new Map<string, string | undefined>()
+    const listed = new Set<string>()
+    const kept: string[] = []
     for (const entry of entries) {
       const [, mode, object, stage, path] =
         /^(\d+) ([0-9a-f]{40}) ([123])\t(.+)$/s.exec(entry) ?? []
       if (path === undefined) continue
-      if (stage === "2") kept.set(path, `${mode},${object},${path}`)
-      else if (!kept.has(path)) kept.set(path, undefined)
+      listed.add(path)
+      if (stage !== "2") continue
+      if (path !== ownPath(path, theirs, theirs))
+        return yield* new GitError({
+          detail: `${ownPath(path, theirs, theirs)} has a conflict that needs a person`,
+        })
+      kept.push(`${mode},${object},${ownPath(path, ours, ours)}`)
     }
-    if (kept.size === 0)
+    if (listed.size === 0)
       return yield* new GitError({ detail: "git merge-tree reported a conflict and named no file" })
     const index = withIndex(repo, "reconcile-prefer-index")
     yield* gitOut(index, ["read-tree", tree])
-    for (const [path, entry] of kept)
-      yield* gitOut(
-        index,
-        entry === undefined
-          ? ["update-index", "--force-remove", "--", path]
-          : ["update-index", "--add", "--replace", "--cacheinfo", entry],
-      )
+    // `--replace` also drops what `theirs` has under a path that is a file in `ours`.
+    for (const path of listed) yield* gitOut(index, ["update-index", "--force-remove", "--", path])
+    for (const entry of kept)
+      yield* gitOut(index, ["update-index", "--add", "--replace", "--cacheinfo", entry])
     return yield* commitTree(repo, yield* gitOut(index, ["write-tree"]), ours, theirs, message)
   })
 
@@ -348,7 +388,20 @@ export const commitFilesOf = (repo: GitRepo, dir: string, commit: string) =>
       dir,
       env: { ...index.env, GIT_DIR: join(repo.dir, ".git"), GIT_WORK_TREE: dir },
     }
-    yield* gitOut(files, ["add", "--all"])
+    // Not `git add`: in a submodule it starts `git status`, which can run a program that the
+    // submodule's own configuration names.
+    const list = ["ls-files", "-z", "--modified", "--deleted", "--others", "--exclude-standard"]
+    const changed = yield* git(files, list)
+    if (changed.code !== 0)
+      return yield* new GitError({
+        detail: `git ls-files failed (${changed.code}): ${changed.stderr.trim().slice(-400)}`,
+      })
+    const update = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
+    const updated = yield* run(files.dir, files.env, update, changed.bytes)
+    if (updated.code !== 0)
+      return yield* new GitError({
+        detail: `git update-index failed (${updated.code}): ${updated.stderr.trim().slice(-400)}`,
+      })
     const tree = yield* gitOut(index, ["write-tree"])
     const [first, second] = yield* parentsOf(repo, commit)
     if (first === undefined || second === undefined)

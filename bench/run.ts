@@ -138,6 +138,7 @@ const runOnce = async (scenario: Scenario) => {
           if (found === undefined) throw new Error(`no pull ${number}`)
           return found
         }),
+      isProtected: () => Effect.sync(() => (api++, true)),
       comments: () => Effect.sync(() => (api++, [])),
       comment: () =>
         Effect.sync(() => {

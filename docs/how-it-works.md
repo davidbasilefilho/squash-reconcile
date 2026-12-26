@@ -39,6 +39,8 @@ After a release, `main` goes back into `next`, the branch the release came from,
 
 - **Changes that do not touch each other** both stay.
 - **Where both changed the same lines**, those of `dev` stay, so the version in development is not overwritten. The pull request gets a comment that names the files, so you can check whether its fix is still missing in `dev`.
+- **Where one has a file and the other a folder or a link** of the same name, the one of `dev` stays, and the comment names it too.
+- **A file that `next` added to a folder `dev` renamed** goes into the renamed folder.
 - **The squash of `dev` into `next`** brings nothing: `dev` already has it, and its files stay.
 - **A commit that no pull request made** stops the run, because nobody reviewed it.
 
