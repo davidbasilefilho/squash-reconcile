@@ -559,7 +559,8 @@ describe("a stabilization branch into dev", () => {
     dev: Record<string, string>,
   ) => {
     const box = await sandbox()
-    await commit(box.seed, { "a.txt": "1\n", "built.txt": "1\n" }, "chore: base")
+    const marked = { ".gitattributes": "built.txt linguist-generated\n" }
+    await commit(box.seed, { "a.txt": "1\n", "built.txt": "1\n", ...marked }, "chore: base")
     await g(box.seed, "branch", "dev")
     await g(box.seed, "checkout", "-q", "-b", "next")
     const { api, state } = fakeGitHub(box)
@@ -631,7 +632,7 @@ describe("a stabilization branch into dev", () => {
 
     await succeeds(reconcileStabilizationIntoIntegration(context()))
 
-    expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe("built.txt")
+    expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe(".gitattributes\nbuilt.txt")
   })
 
   test("pushes nothing when the command fails, or when no pull request made the commit", async () => {

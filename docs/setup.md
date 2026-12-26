@@ -98,7 +98,7 @@ after-merge: |
   bun run check
 ```
 
-Install the tools the command needs in a step before the action. In the command, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
+Mark built files as `linguist-generated` in `.gitattributes`, so the comment leaves them out. Install the tools the command needs in a step before the action. In the command, `$RECONCILE_INTEGRATION_COMMIT` is the commit `dev` was at, so `git show "$RECONCILE_INTEGRATION_COMMIT:package.json"` prints the file as `dev` had it.
 
 The command does not receive the token. But it runs your repository's code on the machine that holds it, so everyone who can merge into `next` or `dev` has to be someone you trust with the key.
 

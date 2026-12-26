@@ -399,14 +399,20 @@ const finishMerge = (ctx: Context, command: string, merged: string, target: stri
     removeFolder,
   )
 
-/** The files of `files` that are the same in both commits. */
-const sameFiles = (repo: GitRepo, one: string, other: string, files: ReadonlyArray<string>) =>
-  gitOut(repo, ["diff", "--name-only", "--no-renames", "-z", one, other]).pipe(
-    Effect.map((output) => {
-      const changed = new Set(output.split("\0"))
-      return files.filter((file) => !changed.has(file))
-    }),
-  )
+/**
+ * The files of `files` that a person wrote: all but those `.gitattributes` marks as
+ * `linguist-generated`, the mark GitHub reads too. A build writes those again, so whose lines they
+ * kept says nothing to a reader.
+ */
+const writtenFiles = (repo: GitRepo, commit: string, files: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    if (files.length === 0) return files
+    const attribute = "linguist-generated"
+    const args = ["check-attr", `--source=${commit}`, "-z", attribute, "--", ...files]
+    // Three fields for each file: its path, the attribute and the value.
+    const fields = (yield* gitOut(repo, args)).split("\0")
+    return files.filter((_, index) => !/^(set|true)$/.test(fields[index * 3 + 2] ?? ""))
+  })
 
 /** The comment on a pull request whose change met other changes on the integration branch. */
 const keptComment = (ctx: Context, change: KeptConflict) => {
@@ -458,13 +464,11 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       if (brought.length === 0 && (yield* treeOf(repo, tip)) !== (yield* treeOf(repo, target)))
         return yield* fail(`The history of ${stabilization} changed ${integration}'s files`)
 
-      const merged = tip
       if (brought.length > 0 && ctx.afterMerge !== undefined)
-        tip = yield* finishMerge(ctx, ctx.afterMerge, merged, target)
+        tip = yield* finishMerge(ctx, ctx.afterMerge, tip, target)
       const kept: KeptConflict[] = []
       for (const change of brought) {
-        // A file the command wrote again, such as a build, no longer holds either side's version.
-        const files = yield* sameFiles(repo, merged, tip, change.files)
+        const files = yield* writtenFiles(repo, target, change.files)
         if (files.length > 0) kept.push({ number: change.number, files })
       }
       if (ctx.beforePush !== undefined) yield* ctx.beforePush
