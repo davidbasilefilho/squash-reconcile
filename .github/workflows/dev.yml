@@ -17,6 +17,10 @@ concurrency:
 jobs:
   validation:
     uses: ./.github/workflows/validation.yml
+    # A called workflow cannot ask for more than its caller has, even in a job that a push skips.
+    permissions:
+      contents: read
+      pull-requests: read
 
   prerelease:
     needs: validation

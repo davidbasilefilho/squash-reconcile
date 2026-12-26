@@ -23,7 +23,7 @@ Squash Reconcile, whose key can push to a protected branch:
 Release:
 
 - A published release is never changed, and a tag is only created, never moved.
-- The files go into a draft, and the release is published last.
+- The files go into a draft, and the release is published last. No draft or release is ever deleted, because another run can publish a draft at any moment.
 
 Check Pull Request:
 

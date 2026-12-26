@@ -85,7 +85,7 @@ The scope is optional. The emojis, the types and the scopes are listed once, in 
 | Check          | What it proves                                                                                                               |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `branch-model` | The title is right, the version is newer than the one on `main`, and a pull request into `main` comes from the current `dev` |
-| `check`        | `mise run verify` passes                                                                                                     |
+| `check`        | `mise run verify` passes, and the version is newer than the one on `main`                                                    |
 | `action`       | Each action installs and starts as it does in a repository that uses it. It sends nothing to GitHub                          |
 
 Pushes to `dev` and `main` run `check` and `action` again before anything is published.

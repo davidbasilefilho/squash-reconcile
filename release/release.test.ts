@@ -26,8 +26,8 @@ interface FakeRelease {
 }
 
 /**
- * An in-memory GitHub that keeps the rules the action relies on: a tag is created only once, and a
- * published release makes its tag when there is none.
+ * An in-memory GitHub that keeps the rules the action relies on: a tag is created only once and has
+ * one published release at most, and publishing makes a missing tag on the default branch.
  */
 const fakeGitHub = () => {
   const state = {
@@ -43,8 +43,8 @@ const fakeGitHub = () => {
     changes: [] as string[],
     /** Answers a request with a failure while it returns true. */
     broken: (_change: string) => false as boolean,
-    /** Called before a change is made; may change the world. */
-    before: (_change: string) => {},
+    /** Called before each request is answered; may change the world. */
+    before: (_request: string) => {},
   }
   let id = 0
   const json = (body: unknown, status = 200) => Response.json(body, { status })
@@ -52,6 +52,8 @@ const fakeGitHub = () => {
   const answer = async (request: Request): Promise<Response> => {
     const { hostname, pathname, searchParams } = new URL(request.url)
     const path = decodeURIComponent(pathname.replace("/repos/o/widget", ""))
+    const change = `${request.method} ${path}`
+    state.before(change)
     if (request.method === "GET") {
       if (path.startsWith("/git/matching-refs/tags/"))
         return json(
@@ -77,8 +79,6 @@ const fakeGitHub = () => {
       return absent()
     }
 
-    const change = `${request.method} ${path}`
-    state.before(change)
     if (state.broken(change)) return json({ message: "Something went wrong" }, 502)
     state.changes.push(change)
     if (path.endsWith("/assets") && hostname === "uploads.github.com") {
@@ -87,10 +87,6 @@ const fakeGitHub = () => {
       const asset = { name, state: "uploaded", text: await request.text() }
       release?.assets.push(asset)
       return json(asset, 201)
-    }
-    if (request.method === "DELETE") {
-      state.releases = state.releases.filter((release) => path !== `/releases/${release.id}`)
-      return new Response(null, { status: 204 })
     }
     const body = (await request.json()) as Record<string, string>
     if (path === "/git/refs") {
@@ -103,16 +99,20 @@ const fakeGitHub = () => {
       state.notesFrom = body["previous_tag_name"]
       return json({ body: "Written by GitHub" })
     }
+    const target = state.releases.find((entry) => path === `/releases/${entry.id}`)
+    const tagName = body["tag_name"] ?? target?.tag_name
+    if (
+      !body["draft"] &&
+      state.releases.some((entry) => entry !== target && !entry.draft && entry.tag_name === tagName)
+    )
+      return json({ message: "Validation Failed" }, 422)
     if (request.method === "POST")
       state.releases.push({ id: ++id, assets: [], ...body } as unknown as FakeRelease)
-    const release =
-      request.method === "POST"
-        ? state.releases.at(-1)
-        : state.releases.find((entry) => path === `/releases/${entry.id}`)
+    const release = request.method === "POST" ? state.releases.at(-1) : target
     if (release === undefined) return absent()
     Object.assign(release, body)
     if (!release.draft && !state.tags.has(release.tag_name))
-      state.tags.set(release.tag_name, { type: "commit", sha: String(body["target_commitish"]) })
+      state.tags.set(release.tag_name, { type: "commit", sha: "d".repeat(40) })
     return json(release)
   }
   return { state, answer }
@@ -269,9 +269,11 @@ describe("a rerun", () => {
 
     expect(result.output).toContain("created=true\n")
     expect(github.state.tags.get("v0.3.0")?.sha).toBe(commit)
-    expect(github.state.releases).toHaveLength(1)
-    expect(github.state.releases[0]).toMatchObject({ draft: false, body: "Written by GitHub" })
-    expect(github.state.releases[0]?.assets.map(({ name, text }) => [name, text]).sort()).toEqual([
+    // The first draft stays: another run could publish it while this one deletes it.
+    expect(github.state.changes.filter((change) => change.startsWith("DELETE"))).toEqual([])
+    const published = github.state.releases.filter(({ draft }) => !draft)
+    expect(published).toMatchObject([{ body: "Written by GitHub" }])
+    expect(published[0]?.assets.map(({ name, text }) => [name, text]).sort()).toEqual([
       ["widget.tgz", "archive"],
       ["widget.tgz.sha256", "sum"],
     ])
@@ -285,25 +287,6 @@ describe("a rerun", () => {
     github.state.broken = () => false
 
     expect((await run(github)).output).toContain("created=true\n")
-  })
-
-  test("leaves alone a draft that a person is writing for the same version", async () => {
-    const github = fakeGitHub()
-    const draft: FakeRelease = {
-      id: 99,
-      tag_name: "v0.3.0",
-      name: "Mine",
-      body: "Not finished",
-      draft: true,
-      prerelease: false,
-      make_latest: "true",
-      assets: [],
-    }
-    github.state.releases.push({ ...draft })
-
-    expect((await run(github, { RELEASE_FILES: "dist/*" }, archives)).exitCode).toBe(0)
-
-    expect(github.state.releases.find(({ id }) => id === 99)).toEqual(draft)
   })
 })
 
@@ -335,6 +318,30 @@ describe("a refusal publishes nothing", () => {
     expect(result.log).toContain(`already on the commit ${otherCommit}`)
     expect(github.state.tags.get("v0.3.0")?.sha).toBe(otherCommit)
     expect(github.state.releases.every(({ draft }) => draft)).toBe(true)
+  })
+
+  test("when a run on another commit publishes the version after the tags were read", async () => {
+    const github = fakeGitHub()
+    github.state.before = (request) => {
+      if (request !== "GET /releases/tags/v0.3.0") return
+      github.state.tags.set("v0.3.0", { type: "commit", sha: otherCommit })
+      github.state.releases.push({
+        id: 99,
+        tag_name: "v0.3.0",
+        name: "widget 0.3.0",
+        body: "",
+        draft: false,
+        prerelease: false,
+        make_latest: "true",
+        assets: [],
+      })
+    }
+
+    const result = await run(github)
+
+    expect(result.exitCode).toBe(1)
+    expect(result.log).toContain(`already on the commit ${otherCommit}`)
+    expect(result.output).toBe("")
   })
 
   test("when the published release lacks a file", async () => {

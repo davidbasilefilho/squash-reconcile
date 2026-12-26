@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   pull-request:
@@ -25,7 +26,7 @@ jobs:
         uses: davidbasilefilho/worker-app/check-pull-request@<full commit SHA> # v0.3.0
 ```
 
-Replace `<full commit SHA>` with the commit of the [release of Worker App](https://github.com/davidbasilefilho/worker-app/releases) you want, 0.3.0 or newer. The job needs the permission `contents: read` and, without `version-ignore`, nothing else: no secret and no GitHub App. Keep `edited` in the list, so a new title or another base branch is checked again.
+Replace `<full commit SHA>` with the commit of the [release of Worker App](https://github.com/davidbasilefilho/worker-app/releases) you want, 0.3.0 or newer. The job needs the permissions `contents: read` and `pull-requests: read` and nothing else: no secret and no GitHub App. Keep `edited` in the list, so a new title or another base branch is checked again.
 
 To stop a pull request that fails from being merged, open Settings, Rules, Rulesets, and add `pull-request` to the required status checks of your branches.
 
@@ -57,8 +58,6 @@ jobs:
             AGENTS.md
 ```
 
-`version-ignore` needs the permission `pull-requests: read`, to list the files of the pull request.
-
 ## What it checks
 
 **The title** has the form of [Conventional Commits](https://www.conventionalcommits.org): `fix: keep the author's commit` or `feat(api): add a search`. When GitHub squashes a pull request, its title can become the commit, so this keeps your history readable. The usual types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore` and `revert`. To turn this check off, set `check-title: false`.
@@ -71,11 +70,17 @@ jobs:
 
 A pull request that changes only files in `version-ignore` needs no new version. A renamed file counts under both its names. With `source-branch` set, a pull request into `main` is a release and always needs one.
 
+## What it does not cover
+
+- **A pull request can change the workflow that checks it.** GitHub runs the workflow as the pull request has it, so someone could turn the check off there. Look at changes in `.github/workflows` before you merge.
+- **A green check stays green when `main` moves.** The check does not run again by itself, so after a release an open pull request can carry a version that is no longer higher. Run its check again, or push to it.
+- **Merge queues are not supported.** The action accepts only the `pull_request` event, so a required check would never pass in a queue.
+
 ## Inputs
 
 | Input            | Default              | What it is                                                                                                                                    |
 | ---------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `token`          | the workflow's token | A token that can read Contents, and Pull requests when `version-ignore` is set                                                                |
+| `token`          | the workflow's token | A token that can read Contents and Pull requests                                                                                              |
 | `check-title`    | `true`               | Whether the title is checked                                                                                                                  |
 | `types`          | the usual types      | The types a title may have, such as `feat, fix, docs`                                                                                         |
 | `emojis`         | none                 | The [emoji](#titles-with-an-emoji) each type starts with. It names the types too, so leave `types` out                                        |
@@ -117,7 +122,9 @@ A problem of the pull request says what to change in it. After you edit the titl
 | The branch does not exist              | Set `release-branch` and `source-branch` to the names your repository uses                           |
 | is not protected                       | Add a ruleset to the source branch, then run the check again                                         |
 | has moved since this run started       | Look at the run of the newest commit. This one is out of date                                        |
+| has newer commits than this run        | Look at the newest run of the pull request. Repeating an old one checks an old commit                |
+| The base changed                       | The same: the newest run looks at the merge into the new base                                        |
 | has no file                            | Set `version-file` to the file with your version, from the root of the repository                    |
-| Resource not accessible by integration | Give the job the permission `contents: read`, and `pull-requests: read` if you set `version-ignore`  |
+| Resource not accessible by integration | Give the job the permissions `contents: read` and `pull-requests: read`                              |
 
 Only github.com is supported.

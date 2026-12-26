@@ -27,10 +27,13 @@ export interface Tag {
   readonly sha: string
 }
 
-/** What the action asks GitHub to put in a release. */
+/**
+ * What the action asks GitHub to put in a release. It names no commit, because the release takes
+ * the one its tag is on, and GitHub refuses the workflow's own token when it names a commit that
+ * changes workflow files.
+ */
 export interface ReleaseFields {
   readonly tag_name: string
-  readonly target_commitish: string
   readonly name: string
   readonly body: string
   readonly draft: boolean
@@ -92,8 +95,6 @@ export const makeReleases = (client: GitHubClient) => ({
   /** Replaces the fields of a release. */
   update: (id: number, fields: ReleaseFields) =>
     client.write(ReleaseSchema, "PATCH", `/releases/${id}`, fields),
-  /** Deletes a release. */
-  remove: (id: number) => client.send("DELETE", `/releases/${id}`),
   /** Adds a file to a release. */
   upload: (id: number, name: string, file: Blob) =>
     client.upload(Asset, `/releases/${id}/assets?name=${encodeURIComponent(name)}`, file),

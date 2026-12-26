@@ -57,6 +57,8 @@ runs:
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version: "^1.5.0"
+        # Another job of the repository can write to the cache, so this Bun never comes from it.
+        no-cache: true
     # As in squash-reconcile: everything runs in the folder of this repository's files, so no file of
     # the workspace can configure the program that holds the token.
     - name: Install the action's dependencies

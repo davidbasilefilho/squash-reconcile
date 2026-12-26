@@ -14,24 +14,54 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
+interface Pull {
+  title?: string
+  from?: string
+  into?: string
+  /** The newest commit of the pull request. */
+  sha?: string
+  /** The repository of the branch: another number is a fork, and null a deleted one. */
+  repo?: number | null
+  changedFiles?: number
+}
+
+/** The pull request as GitHub describes it, in an event and in an answer. */
+const describePull = ({
+  title = "fix: keep it",
+  from = "work",
+  into = "dev",
+  sha = head,
+  repo = 1,
+  changedFiles = 1,
+}: Pull) => ({
+  number: 7,
+  changed_files: changedFiles,
+  title,
+  head: { ref: from, sha, repo: repo === null ? null : { id: repo, full_name: "x/y" } },
+  base: { ref: into, sha: "c".repeat(40), repo: { id: 1, full_name: "o/widget" } },
+})
+
 /** What GitHub has: the versions on the branches and in the merged result, and the branches. */
 interface World {
   versions?: Record<string, string>
   branches?: Record<string, { protected: boolean; sha: string }>
   /** The files the pull request changes, each with its old name if it was renamed. */
   files?: Array<{ filename: string; previous_filename?: string }>
+  /** What changed in the pull request since the event of the run. */
+  since?: Pull
   /** Paths GitHub fails on. */
   broken?: RegExp
 }
 
 const fakeGitHub =
-  ({ versions, branches, files = [], broken }: World) =>
+  (pull: Pull, { versions, branches, files = [], since, broken }: World) =>
   (request: Request): Response => {
     const { pathname, searchParams } = new URL(request.url)
     const path = decodeURIComponent(pathname.replace("/repos/o/widget", ""))
     // The action only reads.
     if (request.method !== "GET") throw new Error(`unexpected ${request.method} ${path}`)
     if (broken?.test(path) === true) return Response.json({ message: "Oops" }, { status: 502 })
+    if (path === "/pulls/7") return Response.json(describePull({ ...pull, ...since }))
     if (path === "/pulls/7/files") return Response.json(files)
     if (path === "/contents/package.json") {
       const all = { [merged]: "0.3.0", main: "0.2.0", ...versions }
@@ -54,34 +84,12 @@ const fakeGitHub =
       : Response.json({ protected: branch.protected, commit: { sha: branch.sha } })
   }
 
-interface Pull {
-  title?: string
-  from?: string
-  into?: string
-  /** The repository of the branch: another number is a fork, and null a deleted one. */
-  repo?: number | null
-  changedFiles?: number
-}
-
 /** Checks a pull request that is right, except for what `pull`, `world` and `inputs` change. */
 const check = async (pull: Pull = {}, world: World = {}, inputs: Record<string, string> = {}) => {
   const root = await mkdtemp(join(tmpdir(), "check-"))
   roots.push(root)
-  const { title = "fix: keep it", from = "work", into = "dev", repo = 1, changedFiles = 1 } = pull
   const event = join(root, "event.json")
-  await Bun.write(
-    event,
-    JSON.stringify({
-      action: "opened",
-      pull_request: {
-        number: 7,
-        changed_files: changedFiles,
-        title,
-        head: { ref: from, sha: head, repo: repo === null ? null : { id: repo, full_name: "x/y" } },
-        base: { ref: into, sha: "c".repeat(40), repo: { id: 1, full_name: "o/widget" } },
-      },
-    }),
-  )
+  await Bun.write(event, JSON.stringify({ action: "opened", pull_request: describePull(pull) }))
   return runAction(
     main,
     {
@@ -97,7 +105,7 @@ const check = async (pull: Pull = {}, world: World = {}, inputs: Record<string, 
       GITHUB_SHA: merged,
       ...inputs,
     },
-    fakeGitHub(world),
+    fakeGitHub(pull, world),
   )
 }
 
@@ -130,6 +138,12 @@ describe("a pull request passes", () => {
       ignored,
     ],
     ["with no version to check", {}, { versions: { [merged]: "" } }, { CHECK_VERSION_FILE: "" }],
+    [
+      "when its title was mended since the event",
+      { title: "Update" },
+      { since: { title: "fix: x" } },
+      {},
+    ],
     ["from any branch when no source is set", { into: "main" }, {}, { CHECK_SOURCE_BRANCH: "" }],
   ])("%s", async (_, pull, world, inputs) => {
     const result = await check(pull, world, inputs)
@@ -193,6 +207,35 @@ describe("a pull request is refused", () => {
       { branches: { dev: { protected: false, sha: head } } },
       {},
       "is not protected",
+    ],
+    ["with a title spoiled since the event", {}, { since: { title: "Update" } }, {}, "The title"],
+    [
+      "into main from a work branch, a base it got since the event",
+      {},
+      { since: { into: "main" } },
+      { CHECK_VERSION_FILE: "" },
+      "Only dev of o/widget",
+    ],
+    [
+      "when the merge of the event is not the one into its base",
+      {},
+      { since: { into: "next" } },
+      {},
+      "The base changed from dev to next",
+    ],
+    [
+      "with commits newer than the event",
+      {},
+      { since: { sha: merged, title: "Update" } },
+      {},
+      "has newer commits",
+    ],
+    [
+      "when the branch rule names a release branch that does not exist",
+      {},
+      {},
+      { CHECK_RELEASE_BRANCH: "stable", CHECK_VERSION_FILE: "" },
+      "The branch stable does not exist",
     ],
     ["from a fork", { repo: 2 }, {}, { CHECK_ALLOW_FORKS: "false" }, "comes from a fork"],
     [

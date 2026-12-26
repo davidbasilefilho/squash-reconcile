@@ -216,8 +216,9 @@ const requireOn = (releases: Releases, tag: Tag, commit: string) =>
     )
 
 /**
- * Creates the tag on the commit. GitHub does it only while there is no such tag, so another run
- * that took the version meanwhile makes this one fail.
+ * Makes sure that the tag is on the commit, and creates it when there is none. GitHub creates it
+ * only while there is no such tag, so another run that took the version meanwhile makes this one
+ * fail.
  */
 const claimTag = (releases: Releases, name: string, commit: string) =>
   releases.createTag(name, commit).pipe(
@@ -231,10 +232,26 @@ const claimTag = (releases: Releases, name: string, commit: string) =>
   )
 
 /**
+ * Says which drafts earlier runs left for the tag. It deletes none, because another run can publish
+ * its draft at any moment, and a delete would then take a published release away.
+ */
+const reportLeftovers = (releases: Releases, tag: string, own: number) =>
+  Effect.gen(function* () {
+    const left = (yield* releases.drafts).filter(
+      ({ id, tag_name: name, body }) => id !== own && name === tag && body === unfinished,
+    )
+    if (left.length > 0)
+      yield* Console.log(
+        `::notice::${left.length} unfinished draft(s) of ${tag} from earlier runs are still among the releases. You can delete them there`,
+      )
+  }).pipe(Effect.ignore)
+
+/**
  * Tags the commit and publishes its release, or accepts the one that is there. What a person can
  * see comes last: the files go into a draft, then the tag is created, then the release is
  * published. So a run that fails leaves at most a draft or a tag on this commit, and the next run
- * goes on from there. A draft it finds is made again, because its files can be of another build.
+ * goes on from there. It makes a draft of its own, because the files of another can be of another
+ * build, and never deletes one.
  */
 export const release = (client: GitHubClient, inputs: Inputs) =>
   Effect.gen(function* () {
@@ -250,6 +267,15 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
 
     const published = yield* releases.published(tag)
     if (published !== undefined) {
+      if (existing === undefined) {
+        // Another run made both since the tags were listed.
+        const made = (yield* releases.tags(tag)).find(({ name }) => name === tag)
+        if (made === undefined)
+          return yield* fail(
+            `The release ${tag} is published, but its tag cannot be found. Run the job again`,
+          )
+        yield* requireOn(releases, made, commit)
+      }
       const held = new Set(published.assets.map(({ name }) => name))
       const missing = [...files.keys()].filter((name) => !held.has(name))
       if (missing.length > 0)
@@ -279,7 +305,6 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
       ))
     const fields: ReleaseFields = {
       tag_name: tag,
-      target_commitish: commit,
       name: `${inputs.name} ${version}`,
       body,
       draft: false,
@@ -288,14 +313,9 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
     }
 
     if (files.size === 0) {
-      if (existing === undefined) yield* claimTag(releases, tag, commit)
+      yield* claimTag(releases, tag, commit)
       yield* releases.create(fields)
     } else {
-      for (const draft of yield* releases.drafts)
-        if (draft.tag_name === tag && draft.body === unfinished) {
-          yield* Console.log(`Removing the unfinished draft ${draft.id} of an earlier run`)
-          yield* releases.remove(draft.id)
-        }
       const draft = yield* releases.create({
         ...fields,
         body: unfinished,
@@ -309,8 +329,9 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
             `GitHub did not keep the file ${name} whole, so nothing was published. Run the job again`,
           )
       }
-      if (existing === undefined) yield* claimTag(releases, tag, commit)
+      yield* claimTag(releases, tag, commit)
       yield* releases.update(draft.id, fields)
+      yield* reportLeftovers(releases, tag, draft.id)
     }
     yield* Console.log(`Published the release ${tag}`)
     return { version, tag, created: true } satisfies Outcome

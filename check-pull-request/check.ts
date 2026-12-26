@@ -26,7 +26,18 @@ const PullRequestSchema = open({
 /** The fields of a pull request the checks read. */
 export type PullRequest = typeof PullRequestSchema.Type
 
-const EventSchema = Schema.fromJsonString(open({ pull_request: PullRequestSchema }))
+const EventSchema = Schema.fromJsonString(
+  open({
+    pull_request: open({
+      number: Schema.Int,
+      head: open({ sha: Schema.String }),
+      base: open({ ref: Schema.String }),
+    }),
+  }),
+)
+
+/** What the event of the run says about the pull request, which can have changed since. */
+export type EventPullRequest = (typeof EventSchema.Type)["pull_request"]
 
 const BranchSchema = open({
   protected: Schema.Boolean,
@@ -127,8 +138,8 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     } satisfies Inputs
   })
 
-/** Reads the pull request from the file in which GitHub describes the event. */
-const readPullRequest = (path: string) =>
+/** Reads which pull request the run is for from the file in which GitHub describes the event. */
+const readEvent = (path: string) =>
   Effect.tryPromise(() => Bun.file(path).text()).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(EventSchema)),
     Effect.map((event) => event.pull_request),
@@ -146,16 +157,29 @@ const checkTitle = ({ grammar }: Rules, { title }: PullRequest) =>
         `The title ${JSON.stringify(title)} does not have the right form. Edit it to ${describeTitle(grammar)}`,
       ]
 
+/** The problem of a release branch that is not there, without which no rule about it can apply. */
+const checkReleaseBranch = (client: GitHubClient, { releaseBranch }: Rules) =>
+  orAbsent(client.get(BranchSchema, `/branches/${encodeURIComponent(releaseBranch)}`)).pipe(
+    Effect.map((branch) =>
+      branch === undefined
+        ? [`The branch ${releaseBranch} does not exist. Set release-branch to the one that does`]
+        : [],
+    ),
+  )
+
 const checkBranches = (client: GitHubClient, rules: Rules, { head, base }: PullRequest) =>
   Effect.gen(function* () {
     const { releaseBranch, sourceBranch } = rules
     const ours = head.repo?.id === base.repo.id
-    if (base.ref !== releaseBranch || sourceBranch === undefined)
+    if (base.ref !== releaseBranch || sourceBranch === undefined) {
+      const missing = sourceBranch === undefined ? [] : yield* checkReleaseBranch(client, rules)
       return ours || rules.allowForks
-        ? []
+        ? missing
         : [
+            ...missing,
             `The pull request comes from a fork. Push the branch to ${base.repo.full_name} and open the pull request from there`,
           ]
+    }
     if (!ours || head.ref !== sourceBranch)
       return [
         `Only ${sourceBranch} of ${base.repo.full_name} may open a pull request into ${releaseBranch}. Change the base of this one to ${sourceBranch}`,
@@ -201,10 +225,20 @@ const nextVersion = (version: string) => {
   return `${major}.${minor}.${Number.parseInt(patch, 10) + 1}`
 }
 
-const checkVersion = (client: GitHubClient, rules: Rules, merged: string) =>
+const checkVersion = (
+  client: GitHubClient,
+  rules: Rules,
+  event: EventPullRequest,
+  pull: PullRequest,
+  merged: string,
+) =>
   Effect.gen(function* () {
     const { releaseBranch, versionFile } = rules
     if (versionFile === undefined) return []
+    if (event.base.ref !== pull.base.ref)
+      return [
+        `The base changed from ${event.base.ref} to ${pull.base.ref} since this run started, so it cannot tell the version. Look at the newest run of the pull request`,
+      ]
     // The merged result has the version the base gets, also when the branch is behind it.
     const version = yield* versionAt(client, versionFile, merged)
     if (version === undefined)
@@ -216,15 +250,8 @@ const checkVersion = (client: GitHubClient, rules: Rules, merged: string) =>
         `The version ${version} in ${versionFile} is not three numbers. Write the version to release next, such as ${nextVersion(version)}`,
       ]
     const released = yield* versionAt(client, versionFile, releaseBranch)
-    if (released === undefined) {
-      // Either nothing was released yet, or the branch is not there at all.
-      const branch = yield* orAbsent(
-        client.get(BranchSchema, `/branches/${encodeURIComponent(releaseBranch)}`),
-      )
-      return branch === undefined
-        ? [`The branch ${releaseBranch} does not exist. Set release-branch to the one that does`]
-        : []
-    }
+    // Either nothing was released yet, or the branch is not there at all.
+    if (released === undefined) return yield* checkReleaseBranch(client, rules)
     return Bun.semver.order(version, released) > 0
       ? []
       : [
@@ -233,33 +260,42 @@ const checkVersion = (client: GitHubClient, rules: Rules, merged: string) =>
   })
 
 /**
- * Every problem of a pull request, each in a sentence that also says how to fix it. It reads the
- * event and asks GitHub for the rest, so nothing of the pull request is checked out or run. A check
- * that cannot be made counts as a problem and does not hide what the others find.
+ * Every problem of a pull request, each in a sentence that also says how to fix it. It asks GitHub
+ * for the pull request as it is now, because a run that is repeated gets the event of the first
+ * one, and nothing of it is checked out or run. A check that cannot be made counts as a problem and
+ * does not hide what the others find.
  */
 export const findProblems = (
   client: GitHubClient,
   rules: Rules,
-  pull: PullRequest,
+  event: EventPullRequest,
   merged: string,
 ) =>
-  Effect.all([
-    Effect.succeed(checkTitle(rules, pull)),
-    checkBranches(client, rules, pull).pipe(
-      Effect.catch((error) => Effect.succeed([error.message])),
-    ),
-    checkVersion(client, rules, merged).pipe(
-      // The files are read only when they can make a difference.
-      Effect.flatMap((problems) =>
-        problems.length === 0
-          ? Effect.succeed(problems)
-          : needsNoVersion(client, rules, pull).pipe(
-              Effect.map((exempt) => (exempt ? [] : problems)),
-            ),
+  Effect.gen(function* () {
+    const pull = yield* client.get(PullRequestSchema, `/pulls/${event.number}`)
+    if (pull.head.sha !== event.head.sha)
+      return [
+        "The pull request has newer commits than this run. Look at its newest run, because repeating this one checks the old commit",
+      ]
+    const problems = yield* Effect.all([
+      Effect.succeed(checkTitle(rules, pull)),
+      checkBranches(client, rules, pull).pipe(
+        Effect.catch((error) => Effect.succeed([error.message])),
       ),
-      Effect.catch((error) => Effect.succeed([error.message])),
-    ),
-  ]).pipe(Effect.map((problems) => problems.flat()))
+      checkVersion(client, rules, event, pull, merged).pipe(
+        // The files are read only when they can make a difference.
+        Effect.flatMap((problems) =>
+          problems.length === 0
+            ? Effect.succeed(problems)
+            : needsNoVersion(client, rules, pull).pipe(
+                Effect.map((exempt) => (exempt ? [] : problems)),
+              ),
+        ),
+        Effect.catch((error) => Effect.succeed([error.message])),
+      ),
+    ])
+    return [...new Set(problems.flat())]
+  }).pipe(Effect.catch((error) => Effect.succeed([error.message])))
 
 /**
  * Checks the pull request of the run by the rules in the environment (see `readInputs`), and
@@ -269,8 +305,8 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
     yield* Console.log(`::add-mask::${inputs.token}`)
-    const pull = yield* readPullRequest(inputs.eventPath)
-    const problems = yield* findProblems(makeClient(inputs), inputs.rules, pull, inputs.merged)
+    const event = yield* readEvent(inputs.eventPath)
+    const problems = yield* findProblems(makeClient(inputs), inputs.rules, event, inputs.merged)
     if (problems.length > 0) return yield* reportErrors(problems)
     yield* Console.log("Found no problem in the pull request")
   }).pipe(Effect.catch((error: Usage) => reportErrors([`${error._tag}: ${error.message}`])))

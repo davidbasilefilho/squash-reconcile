@@ -14,7 +14,7 @@ interface Action {
       shell?: string
       "working-directory"?: string
       env?: Record<string, string>
-      with?: Record<string, string>
+      with?: Record<string, string | boolean>
     }>
   }
 }
@@ -109,9 +109,10 @@ describe.each(actions)("%s", (name, variables) => {
       expect(JSON.stringify(step)).not.toContain("inputs.token")
   })
 
-  test("no workspace file picks the Bun version", async () => {
+  test("neither a workspace file nor the cache picks the Bun that runs", async () => {
     const setup = (await read()).steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"))
     expect(setup?.with?.["bun-version"]).toBeString()
     expect(setup?.with?.["bun-version-file"]).toBeUndefined()
+    expect(setup?.with?.["no-cache"]).toBe(true)
   })
 })
