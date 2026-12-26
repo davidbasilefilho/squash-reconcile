@@ -2,28 +2,34 @@
 
 # Worker App
 
-Ready-made GitHub Actions for the routine work of a repository, done by a GitHub App that is yours.
+Ready-made GitHub Actions for the routine work of a repository: checking pull requests, publishing releases and keeping branches together.
 
-[Install](#-how-do-i-install-it) · [Setup](docs/setup.md) · [Squash Reconcile](docs/squash-reconcile.md)
+[Install](#-how-do-i-install-it) · [Setup](docs/setup.md) · [Squash Reconcile](docs/squash-reconcile.md) · [Release](docs/release.md) · [Check Pull Request](docs/check-pull-request.md)
 
 </div>
 
-Some routine work cannot be done with a workflow's built-in token, because it may not push to a protected branch and its pushes start no checks. A GitHub App can do both. You create one App, install it on the repositories you want, and add the actions each of them needs:
+Add the ones your repository needs, each by itself:
 
-| Action                                         | What it does                                                                                                                                                          |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`squash-reconcile`](docs/squash-reconcile.md) | Connects the history again after each squash, so releases from `dev` into `main` and your open pull requests do not show conflicts in changes that are already merged |
+| Action                                             | What it does                                                                                                                                                          |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`squash-reconcile`](docs/squash-reconcile.md)     | Connects the history again after each squash, so releases from `dev` into `main` and your open pull requests do not show conflicts in changes that are already merged |
+| [`release`](docs/release.md)                       | Tags a commit and publishes its GitHub release with your files, once: running it again finishes what is missing and changes nothing that is published                 |
+| [`check-pull-request`](docs/check-pull-request.md) | Checks the title of a pull request and, by the rules you set, its branches and its version, and says how to fix everything it finds                                   |
+
+`release` and `check-pull-request` work with the token every workflow already has. `squash-reconcile` needs a GitHub App of your own, because that token may not push to a protected branch and its pushes start no checks.
 
 An action knows nothing about your project. When one repository needs something more, it keeps that in a script of its own, and the action finds it there.
 
 ## 📦 How do I install it?
 
-It takes a few minutes, once per repository. You need a GitHub App of your own, because the workflow's built-in token cannot push to a protected `dev`.
+For `release` and `check-pull-request`, copy the workflow from the page of the action ([release](docs/release.md#how-to-use-it), [check-pull-request](docs/check-pull-request.md#how-to-use-it)). There is nothing else to set up.
+
+`squash-reconcile` takes a few minutes, once per repository:
 
 1. Create a GitHub App that can write Contents, Pull requests and Workflows, and install it on your repository.
 2. Create an environment named `reconcile` that only `main` and `dev` can use, and put the App's `APP_CLIENT_ID` and `APP_PRIVATE_KEY` in its secrets.
 3. Allow the App to bypass the ruleset of `dev`.
-4. Add a workflow that calls the action. For `squash-reconcile`, this is `.github/workflows/reconcile.yml`:
+4. Add the workflow `.github/workflows/reconcile.yml`:
 
 ```yaml
 name: Reconcile
@@ -83,7 +89,7 @@ Report what you verified and what is left for me to do.
 
 ## 💡 Why Worker App?
 
-- **One App for all your repositories.** The App and its key are yours, and each run gets a token for its own repository only.
+- **One App for all your repositories.** Only `squash-reconcile` needs it. The App and its key are yours, and each run gets a token for its own repository only.
 
 - **Your key stays out of reach.** An action runs only its own code, and no file from a branch can change the program that holds the token ([what it trusts](docs/setup.md#what-you-trust-with-it)).
 
@@ -93,7 +99,11 @@ Report what you verified and what is left for me to do.
 
 - **It asks when it matters.** A pull request with a real conflict gets one comment that names the files, and its branch stays as you left it. When `main` has something `dev` never had, the run stops and says so.
 
-- **Safe to run again.** It looks at the branches as they are now, so a repeated run or two quick merges end in the same place.
+- **Releases that are whole.** `release` publishes only when every file is there, and never replaces a version that is out.
+
+- **Problems told once.** `check-pull-request` names everything that is wrong with a pull request in one run, each with the way to fix it.
+
+- **Safe to run again.** An action looks at the repository as it is now, so a repeated run ends in the same place.
 
 ## 🔧 Development
 

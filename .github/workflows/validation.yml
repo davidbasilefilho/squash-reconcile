@@ -18,43 +18,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # A pull request squashes into one commit whose message is its title, and only dev is released.
+  # A pull request squashes into one commit whose message is its title, only dev is released, and a
+  # change carries a version newer than the one on main.
   branch-model:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
-      # Compared with the live protected dev branch, because the head's name alone proves nothing.
-      - name: Require the current protected dev for main
-        if: github.base_ref == 'main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" || "$HEAD_REF" != dev ]]; then
-            echo "::error::Only dev of $GITHUB_REPOSITORY may open a pull request into main. Open this one into dev."
-            exit 1
-          fi
-          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq 'select(.protected) | .commit.sha')"
-          if [[ "$current" != "$HEAD_SHA" ]]; then
-            echo "::error::dev moved, or is not a protected branch."
-            exit 1
-          fi
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up tools
-        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-      - name: Install dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-      # The title arrives through the environment, never inside the script.
-      - name: Check the title
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: bun scripts/commit-title.ts title "$TITLE"
+      # scripts/commit-title.ts reads the emojis and the scopes from here, so the Git hook accepts the
+      # same titles.
+      - name: Check the title, the branches and the version
+        uses: ./check-pull-request
+        with:
+          emojis: |
+            :tada: feat, perf, release
+            :wrench: fix
+            :blue_book: docs
+            :broom: chore, refactor, test, ci, build, style, revert
+          # action: the actions, their inputs and what a run does. ci: this repository's workflows and
+          # checks. deps: the dependencies and the tools. release: the version and its publication.
+          scopes: action, ci, deps, release
+          source-branch: dev
+          version-file: package.json
 
   check:
     runs-on: ubuntu-latest
@@ -75,8 +67,8 @@ jobs:
       - name: Verify
         run: mise run verify
 
-  # Runs the action as a repository that uses it does: its own Bun, its production dependencies and
-  # its program. The run stops at the check of the branch, before any request to GitHub, so the token
+  # Runs each action as a repository that uses it does: its own Bun, its production dependencies and
+  # its program. The run stops at the check of an input, before any request to GitHub, so the token
   # is never used and the message shows that everything before it worked.
   action:
     runs-on: ubuntu-latest
@@ -86,21 +78,42 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the action for branches that were not pushed
-        id: run
+      - name: Run squash-reconcile for branches that were not pushed
+        id: squash-reconcile
         continue-on-error: true
         uses: ./squash-reconcile
         with:
           token: not-a-token
           release-branch: not-pushed/release
           integration-branch: not-pushed/integration
-      - name: Require the program to have started and refused
+      - name: Run release for a version that is none
+        id: release
+        continue-on-error: true
+        uses: ./release
+        with:
+          token: not-a-token
+          version: none
+      - name: Run check-pull-request for a scope that is none
+        id: check-pull-request
+        continue-on-error: true
+        uses: ./check-pull-request
+        with:
+          token: not-a-token
+          scopes: "?"
+      - name: Require each program to have started and refused
         env:
-          OUTCOME: ${{ steps.run.outcome }}
+          OUTCOMES: ${{ steps.squash-reconcile.outcome }} ${{ steps.release.outcome }} ${{ steps.check-pull-request.outcome }}
+          RELEASE_VERSION: none
+          CHECK_TITLE: "true"
+          CHECK_SCOPES: "?"
           RECONCILE_RELEASE_BRANCH: not-pushed/release
           RECONCILE_INTEGRATION_BRANCH: not-pushed/integration
         run: |
-          test "$OUTCOME" = failure
+          test "$OUTCOMES" = "failure failure failure"
           test ! -e node_modules/eslint-plugin-jsdoc
           output="$(bun --no-env-file squash-reconcile/main.ts 2>&1)" && exit 1
           echo "$output" | grep -F "run the action on pushes to those two branches only"
+          output="$(bun --no-env-file release/main.ts 2>&1)" && exit 1
+          echo "$output" | grep -F "version must be a version such as 1.2.3"
+          output="$(bun --no-env-file check-pull-request/main.ts 2>&1)" && exit 1
+          echo "$output" | grep -F "A scope has only lowercase letters"

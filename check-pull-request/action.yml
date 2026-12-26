@@ -1,0 +1,83 @@
+name: Check pull request
+description: Checks the title of a pull request and, if you set them, the rules for its branches and its version, and says how to fix everything it finds. It never checks out or runs a file of the pull request.
+author: David Basile Filho
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  token:
+    description: >-
+      A token with Contents read and Pull requests read. The workflow's own token is enough.
+    default: ${{ github.token }}
+  check-title:
+    description: Whether the title is checked.
+    default: "true"
+  types:
+    description: >-
+      The types a title may have, separated by spaces, commas or lines. Empty means the usual types
+      of Conventional Commits.
+    default: ""
+  emojis:
+    description: >-
+      The emoji each type of title starts with: one emoji per line, followed by its types, for
+      example `:wrench: fix`. Titles then have only these types, so `types` stays empty. Empty means
+      no emoji.
+    default: ""
+  scopes:
+    description: >-
+      The scopes a title may name, separated by spaces, commas or lines. Empty accepts any.
+    default: ""
+  release-branch:
+    description: The branch that receives releases.
+    default: main
+  source-branch:
+    description: >-
+      The one branch that may open a pull request into the release branch. It has to be protected.
+      Empty accepts any branch.
+    default: ""
+  allow-forks:
+    description: Whether a pull request may come from a fork. Into the release branch it never may while `source-branch` is set.
+    default: "true"
+  version-file:
+    description: >-
+      The file whose version has to be higher than on the release branch: a JSON file with a
+      `version`, such as `package.json`, or a `Cargo.toml`. Empty checks no version.
+    default: ""
+  version-ignore:
+    description: >-
+      The files that can change without a new version, one glob per line. A pull request from the
+      source branch into the release branch needs one always.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # Installs Bun on the runner's PATH. A Bun that already matches the range is reused.
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: "^1.5.0"
+        # Another job of the repository can write to the cache, so this Bun never comes from it.
+        no-cache: true
+    # As in squash-reconcile: everything runs in the folder of this repository's files, so no file of
+    # the workspace can configure the program that holds the token.
+    - name: Install the action's dependencies
+      shell: bash
+      working-directory: ${{ github.action_path }}/..
+      run: bun install --frozen-lockfile --production --ignore-scripts
+    - name: Check the pull request
+      shell: bash
+      working-directory: ${{ github.action_path }}/..
+      env:
+        CHECK_TOKEN: ${{ inputs.token }}
+        CHECK_TITLE: ${{ inputs.check-title }}
+        CHECK_TYPES: ${{ inputs.types }}
+        CHECK_EMOJIS: ${{ inputs.emojis }}
+        CHECK_SCOPES: ${{ inputs.scopes }}
+        CHECK_RELEASE_BRANCH: ${{ inputs.release-branch }}
+        CHECK_SOURCE_BRANCH: ${{ inputs.source-branch }}
+        CHECK_ALLOW_FORKS: ${{ inputs.allow-forks }}
+        CHECK_VERSION_FILE: ${{ inputs.version-file }}
+        CHECK_VERSION_IGNORE: ${{ inputs.version-ignore }}
+      run: bun --no-env-file check-pull-request/main.ts

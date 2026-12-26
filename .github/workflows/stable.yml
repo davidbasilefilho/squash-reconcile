@@ -17,6 +17,10 @@ concurrency:
 jobs:
   validation:
     uses: ./.github/workflows/validation.yml
+    # A called workflow cannot ask for more than its caller has, even in a job that a push skips.
+    permissions:
+      contents: read
+      pull-requests: read
 
   release:
     needs: validation
@@ -31,4 +35,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Tag and release
-        uses: ./.github/actions/tag-release
+        uses: ./release
+        with:
+          name: Worker App

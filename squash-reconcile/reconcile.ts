@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from "node:path"
 import { $ } from "bun"
 import { Console, Data, Effect, Option } from "effect"
 
+import { isPlainBranch, readRepository, readToken, Usage } from "../src/action.ts"
 import {
   authHeaderSecret,
   botIdentity,
@@ -32,14 +33,6 @@ import { type ApiError, type GitHubApi, makeGitHub, type Pull } from "../src/git
 export class ReconcileError extends Data.TaggedError("ReconcileError")<{
   readonly detail: string
 }> {
-  /** The description shown to the user. */
-  override get message() {
-    return this.detail
-  }
-}
-
-/** The inputs or the branch to reconcile are not usable. */
-export class Usage extends Data.TaggedError("Usage")<{ readonly detail: string }> {
   /** The description shown to the user. */
   override get message() {
     return this.detail
@@ -124,22 +117,6 @@ const withHeads = (ctx: Context, names: ReadonlyArray<string>) =>
     for (const [name, sha] of yield* fetchBranches(ctx.repo, missing)) heads.set(name, sha)
     return { ...ctx, heads } satisfies Context
   })
-
-// --- branch names ---------------------------------------------------------------------------
-
-const safeBranch = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/
-
-/**
- * Whether `name` is a plain branch name: letters, digits, `.`, `_`, `-` and `/`, starting with a
- * letter or digit, with no `..`, `//`, trailing `/` or `.`, or `.lock` ending. Anything else never
- * reaches Git, whether it comes from an input or from a pull request.
- */
-export const isPlainBranch = (name: string): boolean =>
-  safeBranch.test(name) &&
-  !name.includes("..") &&
-  !name.includes("//") &&
-  !/[/.]$|\.lock$/.test(name) &&
-  name !== "HEAD"
 
 // --- release into the branch it came from ---------------------------------------------------
 
@@ -960,15 +937,6 @@ export const reconcileIn = (
 
 // --- entry point ----------------------------------------------------------------------------
 
-const repositoryName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
-/**
- * What a usable token looks like: 20 to 4096 visible ASCII characters, so it cannot break the
- * header it travels in. GitHub documents tokens as opaque and their length changes (installation
- * tokens grew from 40 characters to about 520, `ghs_<app id>_<JWT>`, in 2026), so no length or
- * format beyond that is assumed.
- */
-const tokenShape = /^[\x21-\x7e]{20,4096}$/
-
 /** The most skip patterns accepted, and the longest one. */
 const maxSkipPatterns = 50
 const maxSkipPattern = 200
@@ -1040,23 +1008,11 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
         `The run is for ${ref || "no ref"}, not a push to ${[release, ...releaseSources(branches)].join(" or ")}; run the action on pushes to those ${stabilization === undefined ? "two" : "three"} branches only`,
       )
 
-    const token = env["RECONCILE_TOKEN"] ?? ""
-    if (token === "")
-      return yield* usage(
-        `The token input is empty. It must be a GitHub App installation token: the workflow token cannot push past the ${integration} ruleset or start the required checks (${setupDocs})`,
-      )
-    if (!tokenShape.test(token))
-      return yield* usage(
-        `The token is malformed: expected 20 to 4096 visible ASCII characters with no spaces or line breaks, got ${token.length} characters`,
-      )
-    const repository = env["GITHUB_REPOSITORY"] ?? ""
-    if (
-      !repositoryName.test(repository) ||
-      repository.split("/").some((part) => /^\.+$/.test(part))
+    const token = yield* readToken(
+      env["RECONCILE_TOKEN"],
+      `The token input is empty. It must be a GitHub App installation token: the workflow token cannot push past the ${integration} ruleset or start the required checks (${setupDocs})`,
     )
-      return yield* usage("GITHUB_REPOSITORY is not owner/name")
-    if (env["GITHUB_SERVER_URL"] !== undefined && env["GITHUB_SERVER_URL"] !== "https://github.com")
-      return yield* usage("Only github.com is supported")
+    const repository = yield* readRepository(env)
     // GitHub sets it on every run; the reconcile writes with a bypass key, so only for a branch
     // that a ruleset or branch protection guards.
     if (env["GITHUB_REF_PROTECTED"] === "false")
