@@ -45,9 +45,10 @@ export const botIdentity: GitIdentity = {
 }
 
 /**
- * The environment of every command: the identity, no prompt, no user or system configuration and no
- * hooks (a branch under merge is data, never code), and the token as an HTTP header scoped to the
- * GitHub host so it never reaches argv, a URL or the clone's configuration.
+ * The environment of every command: the identity, no prompt, no user or system configuration, no
+ * hooks (a branch under merge is data, never code), messages in English whatever the machine's
+ * language, because failures are told apart by their text, and the token as an HTTP header scoped
+ * to the GitHub host so it never reaches argv, a URL or the clone's configuration.
  */
 export const gitEnv = (
   identity: GitIdentity,
@@ -69,6 +70,8 @@ export const gitEnv = (
     GIT_COMMITTER_NAME: identity.name,
     GIT_COMMITTER_EMAIL: identity.email,
     GIT_TERMINAL_PROMPT: "0",
+    LC_ALL: "C",
+    LANGUAGE: "C",
     GIT_CONFIG_GLOBAL: devNull,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_COUNT: String(config.length),
