@@ -1,0 +1,4 @@
+[install]
+# A release must be a day old before `bun install` resolves it, so a malicious one has time to be
+# found and pulled.
+minimumReleaseAge = 86400

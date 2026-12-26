@@ -1,0 +1,106 @@
+name: Validation
+
+# Runs on pull requests, and stable.yml and dev.yml call it for main and dev pushes so nothing is
+# released unvalidated. The job names (branch-model, check, action) are the status checks the rulesets
+# of main and dev require.
+on:
+  # `edited` covers a changed title and a changed base branch, which branch-model must see again.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Only a pull request run is cancelled by a newer one. stable.yml and dev.yml queue their own pushes.
+concurrency:
+  group: validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # A pull request squashes into one commit whose message is its title, and only dev is released.
+  branch-model:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Compared with the live protected dev branch, because the head's name alone proves nothing.
+      - name: Require the current protected dev for main
+        if: github.base_ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" || "$HEAD_REF" != dev ]]; then
+            echo "::error::Only dev of $GITHUB_REPOSITORY may open a pull request into main. Open this one into dev."
+            exit 1
+          fi
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq 'select(.protected) | .commit.sha')"
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "::error::dev moved, or is not a protected branch."
+            exit 1
+          fi
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up tools
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+      # The title arrives through the environment, never inside the script.
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: bun scripts/commit-title.ts title "$TITLE"
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Full history, so the version test can read main's package.json.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up tools
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Validate the Git hooks configuration
+        run: hk validate
+      - name: Verify
+        run: mise run verify
+
+  # Runs the action as a repository that uses it does: its own Bun, its production dependencies and
+  # its program. The run stops at the check of the branch, before any request to GitHub, so the token
+  # is never used and the message shows that everything before it worked.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the action for branches that were not pushed
+        id: run
+        continue-on-error: true
+        uses: ./
+        with:
+          token: not-a-token
+          release-branch: not-pushed/release
+          integration-branch: not-pushed/integration
+      - name: Require the program to have started and refused
+        env:
+          OUTCOME: ${{ steps.run.outcome }}
+          RECONCILE_RELEASE_BRANCH: not-pushed/release
+          RECONCILE_INTEGRATION_BRANCH: not-pushed/integration
+        run: |
+          test "$OUTCOME" = failure
+          test ! -e node_modules/eslint-plugin-jsdoc
+          output="$(bun --no-env-file src/main.ts 2>&1)" && exit 1
+          echo "$output" | grep -F "run the action on pushes to those two branches only"
