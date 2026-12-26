@@ -422,7 +422,7 @@ const keptComment = (ctx: Context, change: KeptConflict) => {
   return [
     `### This is in \`${integration}\` too, except for some lines`,
     "",
-    `\`${integration}\` had changed the same parts of **${countOf(change.files.length, "file")}**, and kept its own version there.`,
+    `This and \`${integration}\` did not fit together in **${countOf(change.files.length, "file")}**. What \`${integration}\` had changed there stays. A file that was renamed here may be missing in \`${integration}\`, or there again.`,
     "",
     ...listByFolder(change.files),
     "",

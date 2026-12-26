@@ -303,53 +303,89 @@ const filesOf = (repo: GitRepo, tree: string) =>
 const sameFile = (one: TreeFile | undefined, other: TreeFile | undefined) =>
   one?.mode === other?.mode && one?.object === other?.object
 
-/**
- * Whether `tree`, a merge of the two, has every change `ours` made since they parted. Git guesses
- * which files were renamed, and a wrong guess drops a change without a conflict. A changed file may
- * have moved: then it is there whole under a new name, or merged into the name `theirs` gave it.
- * Any doubt counts as a change that is missing.
- */
-const hasChangesOf = (repo: GitRepo, tree: string, ours: string, theirs: string) =>
+/** What two commits have, what they had when they parted, and the files `theirs` renamed since. */
+const sidesOf = (repo: GitRepo, ours: string, theirs: string) =>
   Effect.gen(function* () {
     const base = yield* gitOut(repo, ["merge-base", ours, theirs])
-    const before = yield* filesOf(repo, base)
-    const mine = yield* filesOf(repo, ours)
-    const other = yield* filesOf(repo, theirs)
-    const merged = yield* filesOf(repo, tree)
-    const doubtful = [...mine].filter(
-      ([path, file]) =>
-        !sameFile(file, before.get(path)) &&
-        !sameFile(file, merged.get(path)) &&
-        (!merged.has(path) || sameFile(merged.get(path), other.get(path))),
-    )
-    if (doubtful.length === 0) return true
-
     // Three fields for each file: the status, the old path and the new one.
     const list = ["--name-status", "-z", "--find-renames", "--diff-filter=R", base, theirs]
     const fields = (yield* gitOut(repo, ["diff", ...list])).split("\0")
     const moves = new Map<string, string>()
     for (let index = 1; index + 1 < fields.length; index += 3)
       moves.set(fields[index] ?? "", fields[index + 1] ?? "")
-    for (const [path, file] of doubtful) {
-      if ([...merged].some(([name, found]) => !mine.has(name) && sameFile(found, file))) continue
-      const old = before.get(path)
-      const name = merged.has(path) ? path : (moves.get(path) ?? "")
-      const found = merged.get(name)
-      if (old === undefined || found === undefined || (name !== path && mine.has(name)))
-        return false
-      if (file.mode !== old.mode && file.mode !== found.mode) return false
-      // Merging the change into the file once more alters nothing only when it is already there.
-      const again = yield* git(repo, [
-        "merge-file",
-        "--object-id",
-        "--quiet",
-        file.object,
-        old.object,
-        found.object,
-      ])
-      if (again.code !== 0 || again.stdout.trim() !== found.object) return false
+    return {
+      before: yield* filesOf(repo, base),
+      mine: yield* filesOf(repo, ours),
+      other: yield* filesOf(repo, theirs),
+      moves,
     }
-    return true
+  })
+
+type Sides = Effect.Success<ReturnType<typeof sidesOf>>
+
+/** The empty file, which Git knows in every repository. */
+const emptyObject = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+/**
+ * The files whose change by `ours` is not in `merged`, a merge of the two. Git guesses which files
+ * were renamed, and a wrong guess drops a change without a conflict. A changed file may have moved:
+ * then it is there whole under a new name, or merged into the name `theirs` gave it. Any doubt
+ * counts as a change that is missing.
+ */
+const lostChanges = (repo: GitRepo, sides: Sides, merged: ReadonlyMap<string, TreeFile>) =>
+  Effect.gen(function* () {
+    const { before, mine, other, moves } = sides
+    const isThere = (path: string, file: TreeFile) =>
+      Effect.gen(function* () {
+        const stays = merged.has(path)
+        // A file that `theirs` has as it is says nothing about the one of `ours`.
+        const movedWhole = [...merged].some(
+          ([name, found]) =>
+            !mine.has(name) && sameFile(found, file) && !sameFile(found, other.get(name)),
+        )
+        if (movedWhole) return true
+        // A file that both added has no older version, so both started from nothing.
+        const old = before.get(path) ?? (stays ? { ...file, object: emptyObject } : undefined)
+        const name = stays ? path : (moves.get(path) ?? "")
+        const found = merged.get(name)
+        if (old === undefined || found === undefined || (!stays && mine.has(name))) return false
+        if (file.mode !== old.mode && file.mode !== found.mode) return false
+        // Merging the change into the file once more alters nothing only when it is already there.
+        const again = yield* git(repo, [
+          "merge-file",
+          "--object-id",
+          "--quiet",
+          file.object,
+          old.object,
+          found.object,
+        ])
+        return again.code === 0 && again.stdout.trim() === found.object
+      })
+    const lost: string[] = []
+    for (const [path, file] of mine) {
+      if (sameFile(file, before.get(path)) || sameFile(file, merged.get(path))) continue
+      const mergedHere = merged.has(path) && !sameFile(merged.get(path), other.get(path))
+      if (!mergedHere && !(yield* isThere(path, file))) lost.push(path)
+    }
+    return lost
+  })
+
+/**
+ * The files that a rename by `theirs` took from `ours` or gave back to it with no conflict of their
+ * own: one whose new name `ours` uses for another file, and one that `ours` had deleted.
+ */
+const splitRenames = (
+  { mine, other, moves }: Sides,
+  merged: ReadonlyMap<string, TreeFile>,
+): ReadonlyArray<string> =>
+  [...moves].flatMap(([from, to]) => {
+    const arrived = merged.has(to) && !mine.has(to)
+    if (!mine.has(from)) return arrived ? [to] : []
+    // It may have arrived elsewhere, in a folder that `ours` renamed.
+    const elsewhere = [...merged].some(
+      ([name, found]) => !mine.has(name) && found.object === other.get(to)?.object,
+    )
+    return merged.has(from) || arrived || elsewhere ? [] : [from]
   })
 
 /** The clone with an index of its own, so a tree can be built without the clone's. */
@@ -424,19 +460,26 @@ const settle = (repo: GitRepo, ours: string, theirs: string, renames: boolean) =
 /**
  * Merges `theirs` into `ours` like `merge`, but never conflicts: where both changed the same lines,
  * or the same file in ways that exclude each other, `ours` stays. Returns the merge and the files
- * where that happened. No change of `ours` is lost: when following renames would drop one, the
- * merge is made without them.
+ * where that happened, with those that such a choice took away or brought back. No change of `ours`
+ * is lost: when following renames would drop one, the merge is made without them.
  */
 export const mergePreferOurs = (repo: GitRepo, ours: string, theirs: string, message: string) =>
   Effect.gen(function* () {
+    const sides = yield* sidesOf(repo, ours, theirs)
     let settled = yield* settle(repo, ours, theirs, true)
-    if (!(yield* hasChangesOf(repo, settled.tree, ours, theirs))) {
+    let merged = yield* filesOf(repo, settled.tree)
+    if ((yield* lostChanges(repo, sides, merged)).length > 0) {
       settled = yield* settle(repo, ours, theirs, false)
-      if (!(yield* hasChangesOf(repo, settled.tree, ours, theirs)))
-        return yield* new GitError({ detail: `Merging ${theirs} would lose a change of ${ours}` })
+      merged = yield* filesOf(repo, settled.tree)
+      const lost = yield* lostChanges(repo, sides, merged)
+      if (lost.length > 0)
+        return yield* new GitError({
+          detail: `Merging ${theirs} would lose what changed in ${lost.slice(0, 10).join(", ")}`,
+        })
     }
     const commit = yield* commitTree(repo, settled.tree, ours, theirs, message)
-    return { commit, files: settled.files }
+    const files = [...new Set([...settled.files, ...splitRenames(sides, merged)])].sort()
+    return { commit, files }
   })
 
 /** The text of a file as `commit` has it, or undefined when it has no regular file there. */
