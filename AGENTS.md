@@ -4,23 +4,24 @@ The rules every change follows. [docs/development.md](docs/development.md) expla
 
 ## The principle
 
-Squash Reconcile is for people first and agents second, and has to work well for both. The history, the code and the docs read as a person wrote them, and a person can follow them without knowing which tool made them.
+Worker App is for people first and agents second, and has to work well for both. The history, the code and the docs read as a person wrote them, and a person can follow them without knowing which tool made them.
 
 Do the same thing the same way everywhere, so that when two things differ, the difference means something. Before you add something, look at how the repository already does it.
 
 ## Safety
 
-The action holds a key that can push to a protected branch, so its safety rests on these guards. A change that touches one needs a test that fails without it.
+The actions hold a key that can push to a protected branch, so their safety rests on these guards. The first four are about Squash Reconcile, the action that merges. A change that touches one needs a test that fails without it.
 
-- The merge pushed to the integration branch changes no file.
+- The merge pushed to the integration branch changes no file, unless it brings a pull request from the stabilization branch, which a repository has to turn on.
 - A push only adds commits, and only while the branch is still the commit the merge was made on (the lease).
 - Merges run without a work tree, in a new clone outside the action's folder.
 - Branch names are checked before they reach Git.
-- Only fetch and push receive the token.
+- Only fetch and push receive the token. The after-merge script of a repository gets neither the token nor a link to the clone.
 
 ## Code
 
 - Use Effect for effects and errors, with tagged errors, and call `Effect.runPromise` only at an entry point. Decode everything read from GitHub with Effect Schema before using it.
+- An action is generic. What only one repository needs stays in that repository, in a script or a workflow of its own.
 - Prefer Bun's APIs and the Bun Shell `$` to Node's.
 - Write JSDoc on everything exported. Open with what it does for its caller.
 - Add a test only for a failure that matters and that no other test would catch. Name it as a short sentence about behavior.
@@ -36,4 +37,4 @@ The action holds a key that can push to a protected branch, so its safety rests 
 
 ## The README
 
-Keep its sections and their order, which `tests/readme.test.ts` checks: the pitch, `## 📦 How do I install it?`, `## 💡 Why Squash Reconcile?`, `## 🔧 Development`, `## ❤️ Special thanks` and `## 📄 License`. An emoji marks a section heading only. Write it for someone who has never seen the project, and put the detail in `docs/`.
+Keep its sections and their order, which `tests/readme.test.ts` checks: the pitch, `## 📦 How do I install it?`, `## 💡 Why Worker App?`, `## 🔧 Development`, `## ❤️ Special thanks` and `## 📄 License`. An emoji marks a section heading only. Write it for someone who has never seen the project, and put the detail in `docs/`.

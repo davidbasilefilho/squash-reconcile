@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -15,8 +15,8 @@ import {
   merge,
   mergeOurs,
   push,
-} from "./git.ts"
-import { type GitHubApi, type Pull } from "./github.ts"
+} from "../src/git.ts"
+import { type GitHubApi, type Pull } from "../src/github.ts"
 import {
   conflictComment,
   type Context,
@@ -27,6 +27,7 @@ import {
   reconcileIntegrationIntoPulls,
   reconcileIn,
   reconcileReleaseIntoIntegration,
+  reconcileStabilizationIntoIntegration,
 } from "./reconcile.ts"
 
 const identity = { name: "Fixture", email: "fixture@example.com" }
@@ -128,6 +129,8 @@ interface FakeState {
   merged: Pull[]
   commitPulls: Map<string, Pull[]>
   comments: Map<number, string[]>
+  /** The branches no rule guards. */
+  open: string[]
   /** Called each time a pull request is read; may change the world. */
   onPull?: (read: number, number: number) => Promise<Partial<Pull> | undefined>
 }
@@ -142,6 +145,7 @@ const fakeGitHub = (box: Sandbox) => {
     merged: [],
     commitPulls: new Map(),
     comments: new Map(),
+    open: [],
   }
   let reads = 0
   const fresh = async (pull: Pull): Promise<Pull> => {
@@ -160,6 +164,7 @@ const fakeGitHub = (box: Sandbox) => {
         if (change !== undefined) Object.assign(found, change)
         return fresh(found)
       }),
+    isProtected: (branch) => Effect.succeed(!state.open.includes(branch)),
     comments: (number) =>
       Effect.succeed((state.comments.get(number) ?? []).map((body, id) => ({ id, body }))),
     comment: (number, body) =>
@@ -548,6 +553,448 @@ const prBranch = async (
   await g(box.seed, "checkout", "-q", "dev")
   return tip
 }
+
+describe("a stabilization branch into dev", () => {
+  const script = ".github/squash-reconcile/after-merge.sh"
+  const branches = { release: "main", integration: "dev", stabilization: "next" }
+
+  /** `next` and `dev` start from the same commit; then `next` gains squashes and `dev` a commit. */
+  const split = async (
+    next: ReadonlyArray<{ number: number; files: Record<string, string> }>,
+    dev: Record<string, string>,
+  ) => {
+    const box = await sandbox()
+    const marked = { ".gitattributes": "built.txt linguist-generated\n" }
+    await commit(box.seed, { "a.txt": "1\n", "built.txt": "1\n", ...marked }, "chore: base")
+    await g(box.seed, "branch", "dev")
+    await g(box.seed, "checkout", "-q", "-b", "next")
+    const { api, state } = fakeGitHub(box)
+    for (const { number, files } of next) {
+      const sha = await commit(box.seed, files, `fix: ${number}`)
+      state.commitPulls.set(sha, [
+        pullOf({ number, head: `fix-${number}`, headSha: sha, base: "next", mergeSha: sha }),
+      ])
+    }
+    await g(box.seed, "checkout", "-q", "dev")
+    await commit(box.seed, dev, "feat: next version")
+    await publish(box)
+    const context = (overrides: Partial<Context> = {}) =>
+      contextFor(box, api, { branches, ...overrides })
+    return { box, api, state, context }
+  }
+  const show = (box: Sandbox, file: string) => g(box.remote, "show", `dev:${file}`)
+
+  test("brings each change, keeps dev's lines where both changed, finishes with dev's script and says what was kept", async () => {
+    const text = [
+      'echo "token=${RECONCILE_TOKEN:-none}" > built.txt',
+      'git show "$RECONCILE_INTEGRATION_COMMIT:a.txt" >> built.txt',
+      "git remote >> built.txt",
+      'echo "files=${GITHUB_ENV:-none}" >> built.txt',
+    ].join("\n")
+    const { box, state, context } = await split(
+      [
+        { number: 5, files: { "b.txt": "b\n" } },
+        { number: 6, files: { "a.txt": "next\n", "built.txt": "next\n" } },
+      ],
+      { "a.txt": "dev\n", "built.txt": "dev\n", "c.txt": "c\n", [script]: text },
+    )
+    const before = await remoteSha(box, "dev")
+    process.env["RECONCILE_TOKEN"] = "secret-token"
+    const runnerFile = process.env["GITHUB_ENV"]
+    process.env["GITHUB_ENV"] = "/runner/env"
+    const outcome = await succeeds(reconcileStabilizationIntoIntegration(context())).finally(() => {
+      delete process.env["RECONCILE_TOKEN"]
+      if (runnerFile === undefined) delete process.env["GITHUB_ENV"]
+      else process.env["GITHUB_ENV"] = runnerFile
+    })
+
+    expect(outcome).toMatchObject({ kept: [{ number: 6, files: ["a.txt"] }] })
+    expect(await show(box, "a.txt")).toBe("dev")
+    expect(await show(box, "b.txt")).toBe("b")
+    expect(await show(box, "c.txt")).toBe("c")
+    // The script saw dev's commit, no token, no remote and no file that changes later steps.
+    expect(await show(box, "built.txt")).toBe("token=none\ndev\nfiles=none")
+    expect(await remoteIsAncestor(box, before, "dev")).toBe(true)
+    expect(await remoteIsAncestor(box, await remoteSha(box, "next"), "dev")).toBe(true)
+    expect(state.comments.get(5)).toBeUndefined()
+    expect(state.comments.get(6)).toHaveLength(1)
+    expect(state.comments.get(6)?.[0]).toContain("`a.txt`")
+    expect(state.comments.get(6)?.[0]).not.toContain("built.txt")
+
+    const after = await remoteSha(box, "dev")
+    const again = await succeeds(reconcileStabilizationIntoIntegration(context()))
+    expect(again._tag).toBe("AlreadyReconciled")
+    expect(await remoteSha(box, "dev")).toBe(after)
+    expect((await readdir(box.root)).sort()).toEqual(["remote.git", "runner", "seed"])
+  })
+
+  test("settles a file that one side deleted and the other changed as dev has it", async () => {
+    const { box, context } = await split(
+      [
+        { number: 5, files: { "a.txt": "fixed\n" } },
+        { number: 6, files: { "a.txt": "fixed again\n" } },
+      ],
+      { "built.txt": "2\n" },
+    )
+    await g(box.seed, "rm", "-q", "a.txt")
+    await g(box.seed, "commit", "-q", "-m", "refactor: drop a")
+    await g(box.seed, "push", "-q", "origin", "dev")
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
+
+    expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe(".gitattributes\nbuilt.txt")
+  })
+
+  /** Changes the checked-out files: a text writes a file, a list links to a path, null removes. */
+  const change = async (dir: string, files: Record<string, string | [string] | null>) => {
+    for (const [name, value] of Object.entries(files)) {
+      if (value === null || Array.isArray(value)) await rm(join(dir, name), { recursive: true })
+      if (typeof value === "string") await Bun.write(join(dir, name), value)
+      if (Array.isArray(value)) await symlink(value[0], join(dir, name))
+    }
+    await g(dir, "add", "-A")
+    await g(dir, "commit", "-q", "-m", "fix: change")
+    return g(dir, "rev-parse", "HEAD")
+  }
+
+  test.each([
+    {
+      name: "a folder where dev changed the file",
+      base: { x: "1\n" },
+      next: { x: null, "x/base": "n\n" },
+      dev: { x: "dev\n" },
+      files: { x: "dev" },
+      kept: "`x`",
+    },
+    {
+      name: "a link where dev changed the file",
+      base: { x: "1\n", y: "y\n" },
+      next: { x: ["y"] as [string] },
+      dev: { x: "dev\n" },
+      files: { x: "dev", y: "y" },
+      kept: "`x`",
+    },
+    {
+      name: "a folder where dev added a file",
+      base: { y: "y\n" },
+      next: { "x/base": "n\n" },
+      dev: { x: "dev\n" },
+      files: { x: "dev", y: "y" },
+      kept: "`x`",
+    },
+    {
+      name: "a file where dev added a folder",
+      base: { y: "y\n" },
+      next: { x: "n\n" },
+      dev: { "x/base": "dev\n" },
+      files: { "x/base": "dev", y: "y" },
+      kept: "`x`",
+    },
+    {
+      name: "a file dev changed, renamed to one dev added",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", x: "mine\n" },
+      files: { a: "a\n1\n2\n3\ndev", x: "mine", y: "y" },
+      kept: "`a`, `x`",
+    },
+    {
+      name: "a file dev changed, renamed to a folder dev added",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", "x/f": "mine\n" },
+      files: { a: "a\n1\n2\n3\ndev", "x/f": "mine", y: "y" },
+      kept: "`a`, `x`",
+    },
+    {
+      name: "a file dev changed, split into one dev added and a new one",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n", z: "a\n1\n2\n4\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", x: "mine\n" },
+      files: { a: "a\n1\n2\n3\ndev", x: "mine", y: "y", z: "a\n1\n2\n4" },
+      kept: "`a`, `x`",
+    },
+    {
+      name: "a file dev changed, renamed to a free name next to a conflict",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "next\n1\n2\n3\n", y: "next\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", y: "dev\n" },
+      files: { x: "next\n1\n2\n3\ndev", y: "dev" },
+      kept: "`y`",
+    },
+    {
+      name: "a file dev copied and then changed, renamed to the copy's name",
+      base: { a: "a\n1\n2\n3\n", y: "y\n" },
+      next: { a: null, x: "a\n1\n2\n3\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", x: "a\n1\n2\n3\n" },
+      files: { a: "a\n1\n2\n3\ndev", x: "a\n1\n2\n3", y: "y" },
+      kept: "`a`",
+    },
+    {
+      name: "a file dev changed and a folder dev added to, both renamed onto each other",
+      base: { a: "a\n1\n2\n3\n", "lib/m": "m\n1\n2\n" },
+      next: { a: null, "lib/m": null, b: "a\n1\n2\n3\n", "a/m": "m\n1\n2\n" },
+      dev: { a: "a\n1\n2\n3\ndev\n", b: "mine\n", "lib/n": "n\n" },
+      files: { a: "a\n1\n2\n3\ndev", b: "mine", "lib/n": "n" },
+      kept: "`a`, `b`",
+    },
+    {
+      name: "a file dev left alone, renamed to one dev added",
+      base: { utils: "a\n1\n2\n3\n", y: "y\n" },
+      next: { utils: null, helpers: "a\n1\n2\n3\n" },
+      dev: { helpers: "mine\n" },
+      files: { helpers: "mine", y: "y" },
+      kept: "`helpers`, `utils`",
+    },
+    {
+      name: "a file dev deleted, renamed next to a rename that is not followed",
+      base: { utils: "a\n1\n2\n3\n", old: "b\n4\n5\n6\n" },
+      next: { utils: null, old: null, helpers: "a\n1\n2\n3\n", legacy: "b\n4\n5\n6\n" },
+      dev: { utils: "a\n1\n2\n3\ndev\n", old: null, helpers: "mine\n" },
+      files: { helpers: "mine", legacy: "b\n4\n5\n6", utils: "a\n1\n2\n3\ndev" },
+      kept: "`helpers`, `legacy`, `utils`",
+    },
+    {
+      name: "an empty file dev added to a folder that took the name of a file dev changed",
+      base: { a: "a\n1\n2\n3\n", "lib/m": "m\n1\n2\n" },
+      next: { a: null, "lib/m": null, "a/m": "m\n1\n2\n", "z/init": "" },
+      dev: { a: "a\n1\n2\n3\ndev\n", "lib/init": "" },
+      files: { a: "a\n1\n2\n3\ndev", "lib/init": "", "z/init": "" },
+      kept: "- **`lib`** (1 file)<br>`m`",
+    },
+    {
+      name: "a file both added, empty in dev,",
+      base: { y: "y\n" },
+      next: { init: "next\n" },
+      dev: { init: "" },
+      files: { init: "next", y: "y" },
+      kept: undefined,
+    },
+    {
+      name: "a file in a folder dev split",
+      base: { "lib/a": "a\n1\n2\n", "lib/b": "b\n1\n2\n" },
+      next: { "lib/fix": "fix\n" },
+      dev: { "lib/a": null, "lib/b": null, "p/a": "a\n1\n2\n", "q/b": "b\n1\n2\n" },
+      files: { "lib/fix": "fix", "p/a": "a\n1\n2", "q/b": "b\n1\n2" },
+      kept: undefined,
+    },
+    {
+      name: "a file in a folder dev renamed",
+      base: { "lib/a": "a\n1\n2\n", "lib/b": "b\n1\n2\n" },
+      next: { "lib/fix": "fix\n" },
+      dev: { "lib/a": null, "lib/b": null, "src/a": "a\n1\n2\n", "src/b": "b\n1\n2\n" },
+      files: { "src/a": "a\n1\n2", "src/b": "b\n1\n2", "src/fix": "fix" },
+      kept: undefined,
+    },
+  ])(
+    "$name ends with every file of dev at its own path",
+    async ({ base, next, dev, files, kept }) => {
+      const box = await sandbox()
+      await commit(box.seed, base as unknown as Record<string, string>, "chore: base")
+      await g(box.seed, "branch", "dev")
+      await g(box.seed, "checkout", "-q", "-b", "next")
+      const { api, state } = fakeGitHub(box)
+      const sha = await change(box.seed, next)
+      state.commitPulls.set(sha, [
+        pullOf({ number: 5, head: "fix", headSha: sha, base: "next", mergeSha: sha }),
+      ])
+      await g(box.seed, "checkout", "-q", "dev")
+      await change(box.seed, dev)
+      await publish(box)
+
+      await succeeds(reconcileStabilizationIntoIntegration(contextFor(box, api, { branches })))
+
+      const names = (await g(box.remote, "ls-tree", "-r", "--name-only", "dev")).split("\n")
+      expect(names).toEqual(Object.keys(files))
+      for (const [name, text] of Object.entries(files)) expect(await show(box, name)).toBe(text)
+      const comment = state.comments.get(5)?.[0]
+      if (kept === undefined) expect(comment).toBeUndefined()
+      else expect(comment).toContain(kept)
+    },
+  )
+
+  test("runs no program that the script left in a submodule", async () => {
+    const { box, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    const recorded = await remoteSha(box, "dev")
+    const ran = join(box.root, "ran")
+    const program = join(box.root, "program.sh")
+    await Bun.write(program, `#!/bin/sh\ntouch "${ran}"\n`)
+    await chmod(program, 0o755)
+    const text = [
+      `git clone -q "${box.remote}" sub`,
+      `git -C sub checkout -q ${recorded}`,
+      `git -C sub config core.fsmonitor "${program}"`,
+      "echo built > built.txt; rm c.txt; mkdir c.txt; echo new > c.txt/new",
+    ].join("\n")
+
+    await Bun.write(join(box.seed, script), text)
+    await g(box.seed, "add", script)
+    await g(box.seed, "update-index", "--add", "--cacheinfo", `160000,${recorded},sub`)
+    await g(box.seed, "commit", "-q", "-m", "chore: submodule")
+    await g(box.seed, "push", "-q", "origin", "dev")
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
+
+    expect(await Bun.file(ran).exists()).toBe(false)
+    expect(await g(box.remote, "ls-tree", "--name-only", "dev")).toBe(
+      ".gitattributes\n.github\na.txt\nb.txt\nbuilt.txt\nc.txt\nsub",
+    )
+    expect(await show(box, "built.txt")).toBe("built")
+    expect(await show(box, "c.txt/new")).toBe("new")
+  })
+
+  /** What makes a commit of `next` one that nobody reviewed, or a promotion that is not dev's. */
+  test.each([
+    ["a pull request into another branch", { base: "dev" }, "not the squash of a pull request"],
+    [
+      "a pull request with another squash",
+      { mergeSha: "1".repeat(40) },
+      "not the squash of a pull",
+    ],
+    ["a dev head that dev never had", { head: "dev" }, "is not part of dev's history"],
+    ["dev itself, with more in it", { head: "dev", headSha: "base" }, "differs from the dev head"],
+  ])("refuses a commit of next from %s", async (_, pull, expected) => {
+    const { box, state, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    const before = await remoteSha(box, "dev")
+    const sha = await remoteSha(box, "next")
+    const base = await g(box.seed, "rev-parse", "next^")
+    const made = { number: 5, head: "fix", headSha: sha, base: "next", mergeSha: sha, ...pull }
+    state.commitPulls.set(sha, [
+      pullOf({ ...made, headSha: made.headSha === "base" ? base : made.headSha }),
+    ])
+
+    expect(await failsWith(reconcileStabilizationIntoIntegration(context()))).toContain(expected)
+    expect(await remoteSha(box, "dev")).toBe(before)
+  })
+
+  test("a fork's branch named dev brings its change, as any other pull request", async () => {
+    const { box, state, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    const sha = await remoteSha(box, "next")
+    state.commitPulls.set(sha, [
+      pullOf({ number: 5, head: "dev", headSha: sha, base: "next", mergeSha: sha, repoId: 2 }),
+    ])
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
+
+    expect(await show(box, "b.txt")).toBe("b")
+  })
+
+  test("refuses a merge that changes files, and a next that no rule guards", async () => {
+    const { box, state, context } = await split([], { "c.txt": "c\n" })
+    const before = await remoteSha(box, "dev")
+    await g(box.seed, "checkout", "-q", "-b", "side", "next")
+    await commit(box.seed, { "b.txt": "b\n" }, "feat: side")
+    await g(box.seed, "checkout", "-q", "next")
+    await g(box.seed, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    await g(box.seed, "push", "-q", "origin", "next")
+
+    expect(await failsWith(reconcileStabilizationIntoIntegration(context()))).toContain(
+      "a merge that changes files",
+    )
+    state.open = ["next"]
+    expect(await failsWith(reconcileStabilizationIntoIntegration(context()))).toContain(
+      "next is not a protected branch",
+    )
+    expect(await remoteSha(box, "dev")).toBe(before)
+  })
+
+  test("never updates next as the branch of a pull request into dev", async () => {
+    const { box, state, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    const headSha = await remoteSha(box, "next")
+    state.pulls = [pullOf({ number: 8, head: "next", headSha })]
+
+    const outcomes = await succeeds(reconcileIntegrationIntoPulls(context()))
+
+    expect(outcomes.map(({ result }) => result)).toEqual(["skipped"])
+  })
+
+  test("pushes nothing when the script fails, or when no pull request made the commit", async () => {
+    const { box, state, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      [script]: "echo types are wrong\nfalse\necho not reached\n",
+    })
+    const before = await remoteSha(box, "dev")
+
+    const message = await failsWith(reconcileStabilizationIntoIntegration(context()))
+    expect(message).toContain("types are wrong")
+    expect(message).not.toContain("not reached")
+
+    state.commitPulls.clear()
+    expect(await failsWith(reconcileStabilizationIntoIntegration(context()))).toContain(
+      "not the squash of a pull request into it",
+    )
+    expect(await remoteSha(box, "dev")).toBe(before)
+  })
+
+  test("a script that only next has yet does not run", async () => {
+    const { box, context } = await split([{ number: 5, files: { [script]: "false\n" } }], {
+      "c.txt": "c\n",
+    })
+
+    await succeeds(reconcileStabilizationIntoIntegration(context()))
+
+    expect(await show(box, script)).toBe("false")
+  })
+
+  test("merges again on a dev that moved before the push, and keeps the commit that landed", async () => {
+    const { box, context } = await split([{ number: 5, files: { "b.txt": "b\n" } }], {
+      "c.txt": "c\n",
+    })
+    let moved = ""
+    const beforePush = Effect.promise(async () => {
+      if (moved !== "") return
+      moved = await commit(box.seed, { "d.txt": "d\n" }, "feat: landed meanwhile")
+      await g(box.seed, "push", "-q", "origin", "dev")
+    })
+
+    await succeeds(reconcileStabilizationIntoIntegration(context({ beforePush })))
+
+    expect(await remoteIsAncestor(box, moved, "dev")).toBe(true)
+    expect(await show(box, "b.txt")).toBe("b")
+    expect(await show(box, "d.txt")).toBe("d")
+  })
+
+  test("a whole cycle keeps the branches in step: dev into next, next into main, main back down", async () => {
+    const { box, state, context } = await split([], {
+      "a.txt": "2\n",
+      [script]: "echo no > file-of-the-script\n",
+    })
+    const squash = async (from: string, into: string, number: number) => {
+      const head = await remoteSha(box, from)
+      await g(box.seed, "fetch", "-q", "origin")
+      await g(box.seed, "checkout", "-q", "--detach", `origin/${into}`)
+      await g(box.seed, "merge", "--squash", "-q", `origin/${from}`)
+      await g(box.seed, "commit", "-q", "-m", `squash (#${number})`)
+      const sha = await g(box.seed, "rev-parse", "HEAD")
+      await g(box.seed, "push", "-q", "origin", `HEAD:refs/heads/${into}`)
+      state.commitPulls.set(sha, [
+        pullOf({ number, head: from, headSha: head, base: into, mergeSha: sha }),
+      ])
+    }
+    await squash("dev", "next", 20)
+    // dev moves on, on the lines the promotion holds, before the promotion comes back to it.
+    await g(box.seed, "checkout", "-q", "dev")
+    await commit(box.seed, { "a.txt": "3\n" }, "feat: later")
+    await g(box.seed, "push", "-q", "origin", "dev")
+    await squash("next", "main", 21)
+    const devTree = await remoteTree(box, "dev")
+
+    await succeeds(reconcileIntegration(context()))
+
+    expect(await remoteIsAncestor(box, await remoteSha(box, "main"), "next")).toBe(true)
+    expect(await remoteTree(box, "next")).toBe(await remoteTree(box, "main"))
+    expect(await remoteIsAncestor(box, await remoteSha(box, "next"), "dev")).toBe(true)
+    // Nothing new came from next, so no file of dev changed and the script did not run.
+    expect(await remoteTree(box, "dev")).toBe(devTree)
+  })
+})
 
 describe("dev into open pull requests", () => {
   test("merges dev into a branch that holds squashed commits and merges cleanly, and a rerun changes nothing", async () => {
@@ -1251,14 +1698,18 @@ describe("the entry point", () => {
     expect(result.text).not.toContain(token.slice(0, 20))
   })
 
-  test.each([undefined, "", "refs/heads/feature", "refs/tags/dev", "refs/heads/dev2"])(
-    "rejects a run for the ref %j, which is neither branch",
-    async (ref) => {
-      const result = await run({ ...valid, GITHUB_REF: ref })
-      expect(result.exitCode).toBe(1)
-      expect(result.text).toContain("not a push to main or dev")
-    },
-  )
+  test.each([
+    undefined,
+    "",
+    "refs/heads/feature",
+    "refs/tags/dev",
+    "refs/heads/dev2",
+    "refs/heads/undefined",
+  ])("rejects a run for the ref %j, which is neither branch", async (ref) => {
+    const result = await run({ ...valid, GITHUB_REF: ref })
+    expect(result.exitCode).toBe(1)
+    expect(result.text).toContain("not a push to main or dev")
+  })
 
   test("picks the branches from the inputs, so a push to the default names is not a run", async () => {
     const result = await run({
@@ -1275,10 +1726,17 @@ describe("the entry point", () => {
     ["integration", { RECONCILE_INTEGRATION_BRANCH: "a..b" }, "integration-branch"],
     ["integration", { RECONCILE_INTEGRATION_BRANCH: "HEAD" }, "integration-branch"],
     ["both", { RECONCILE_RELEASE_BRANCH: "dev" }, "must differ"],
+    ["stabilization", { RECONCILE_STABILIZATION_BRANCH: "-x" }, "stabilization-branch"],
+    ["stabilization", { RECONCILE_STABILIZATION_BRANCH: "dev" }, "must differ"],
   ])("rejects an unusable %s branch input", async (_, inputs, expected) => {
     const result = await run({ ...valid, ...inputs })
     expect(result.exitCode).toBe(1)
     expect(result.text).toContain(expected)
+  })
+
+  test("a push to the stabilization branch runs the reconcile of the integration branch", async () => {
+    const env = { ...valid, GITHUB_REF: "refs/heads/next", RECONCILE_STABILIZATION_BRANCH: "next" }
+    expect((await succeeds(readInputs(env))).mode).toBe("integration")
   })
 
   test("rejects too many or too long skip-branches patterns", async () => {

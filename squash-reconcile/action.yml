@@ -18,10 +18,17 @@ inputs:
   integration-branch:
     description: The branch that receives the other pull requests, by squash.
     default: dev
+  stabilization-branch:
+    description: >-
+      The branch where a version is closed while the integration branch moves on to the next one, for
+      example `next`. Releases then come from it, and what it gains is merged into the integration
+      branch, whose own lines stay where both changed the same ones. Empty means there is none, and
+      then no merge ever changes a file of the integration branch.
+    default: ""
   skip-branches:
     description: >-
       Pull request branches never to update, one glob per line (for example `state/**`). Pull
-      requests from forks and the two long-lived branches are always skipped.
+      requests from forks and the long-lived branches are always skipped.
     default: ""
 
 runs:
@@ -32,19 +39,20 @@ runs:
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
         bun-version: "^1.5.0"
-    # The action's own dependencies, from its own lockfile, without install scripts. Everything runs
-    # in the action's folder, never in the workspace, so no file of the repository being reconciled
+    # The actions' own dependencies, from their own lockfile, without install scripts. Everything runs
+    # in the folder of this repository's files, never in the workspace, so no file of the repository being reconciled
     # (a bunfig.toml, an .env, a node_modules) can configure the program that holds the token.
     - name: Install the action's dependencies
       shell: bash
-      working-directory: ${{ github.action_path }}
+      working-directory: ${{ github.action_path }}/..
       run: bun install --frozen-lockfile --production --ignore-scripts
     - name: Reconcile
       shell: bash
-      working-directory: ${{ github.action_path }}
+      working-directory: ${{ github.action_path }}/..
       env:
         RECONCILE_TOKEN: ${{ inputs.token }}
         RECONCILE_RELEASE_BRANCH: ${{ inputs.release-branch }}
         RECONCILE_INTEGRATION_BRANCH: ${{ inputs.integration-branch }}
+        RECONCILE_STABILIZATION_BRANCH: ${{ inputs.stabilization-branch }}
         RECONCILE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
-      run: bun --no-env-file src/main.ts
+      run: bun --no-env-file squash-reconcile/main.ts

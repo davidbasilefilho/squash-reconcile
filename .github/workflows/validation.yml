@@ -89,7 +89,7 @@ jobs:
       - name: Run the action for branches that were not pushed
         id: run
         continue-on-error: true
-        uses: ./
+        uses: ./squash-reconcile
         with:
           token: not-a-token
           release-branch: not-pushed/release
@@ -102,5 +102,5 @@ jobs:
         run: |
           test "$OUTCOME" = failure
           test ! -e node_modules/eslint-plugin-jsdoc
-          output="$(bun --no-env-file src/main.ts 2>&1)" && exit 1
+          output="$(bun --no-env-file squash-reconcile/main.ts 2>&1)" && exit 1
           echo "$output" | grep -F "run the action on pushes to those two branches only"

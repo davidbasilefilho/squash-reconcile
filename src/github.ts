@@ -29,6 +29,8 @@ const PullSchema = open({
 /** The fields of a pull request the reconciler reads. */
 export type Pull = typeof PullSchema.Type
 
+const BranchSchema = open({ name: Schema.String, protected: Schema.Boolean })
+
 const CommentSchema = open({ id: Schema.Number, body: Schema.NullOr(Schema.String) })
 
 /** A comment on a pull request. */
@@ -44,6 +46,8 @@ export interface GitHubApi {
   readonly mergedPulls: (base: string) => Effect.Effect<ReadonlyArray<Pull>, ApiError>
   /** One pull request. */
   readonly pull: (number: number) => Effect.Effect<Pull, ApiError>
+  /** Whether a ruleset or branch protection guards a branch. */
+  readonly isProtected: (branch: string) => Effect.Effect<boolean, ApiError>
   /** The comments on a pull request. */
   readonly comments: (number: number) => Effect.Effect<ReadonlyArray<Comment>, ApiError>
   /** Adds a comment to a pull request. */
@@ -149,6 +153,10 @@ export const makeGitHub = (options: GitHubOptions): GitHubApi => {
         `/pulls${query({ state: "closed", base: target, sort: "updated", direction: "desc", per_page: String(pageSize) })}`,
       ).pipe(Effect.map((pulls) => pulls.filter((pull) => pull.merged_at !== null))),
     pull: (number) => get(PullSchema, `/pulls/${number}`),
+    isProtected: (branch) =>
+      get(BranchSchema, `/branches/${encodeURIComponent(branch)}`).pipe(
+        Effect.map((found) => found.protected),
+      ),
     comments: (number) => paged(CommentSchema, `/issues/${number}/comments`),
     comment: (number, body) =>
       expect2xx("POST", `/issues/${number}/comments`, { body }).pipe(Effect.asVoid),

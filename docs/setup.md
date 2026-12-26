@@ -1,6 +1,6 @@
 # Setup
 
-This page takes you from an ordinary repository to one that reconciles by itself. You do it once per repository, as its owner. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
+This page creates the GitHub App and adds the first action, [`squash-reconcile`](squash-reconcile.md), to a repository. You create the App once, and repeat the steps after it for each repository, as its owner. The examples use the default names, `main` for the release branch and `dev` for the integration branch.
 
 ## Before you start
 
@@ -10,7 +10,7 @@ You need:
 - **Squash as the only merge method.** In Settings, General, Pull Requests, turn off "Allow merge commits" and "Allow rebase merging".
 - **Environments and rulesets in your plan.** Public repositories have both on every plan. A private repository needs GitHub Pro, Team or Enterprise ([GitHub's page on environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)).
 - **github.com.** GitHub Enterprise Server is not supported.
-- **Git 2.38 or newer on the runner.** `ubuntu-latest` has it.
+- **Git 2.38 or newer on the runner**, or 2.43 with a branch that closes a version. `ubuntu-latest` has both.
 
 If the ruleset of `dev` has "Require branches to be up to date before merging", consider turning it off. The action leaves alone a pull request that already merges cleanly, so with that rule you still update those by hand.
 
@@ -27,7 +27,7 @@ If the ruleset of `dev` has "Require branches to be up to date before merging", 
 
 ## 2. Install the App
 
-On the App's page, choose Install App, your account, Only select repositories, and your repository.
+On the App's page, choose Install App, your account, Only select repositories, and your repository. The same App serves every repository of the account: install it on each one, and give each its own environment.
 
 ## 3. Create the environment
 
@@ -55,54 +55,18 @@ Copy the workflow from the [README](../README.md#-how-do-i-install-it) to `.gith
 
 Keep it as a workflow of its own, so a failure here never holds up a release. The first run is the next push to `main` or `dev`.
 
-## Inputs
-
-| Input                | Default | What it is                                                                          |
-| -------------------- | ------- | ----------------------------------------------------------------------------------- |
-| `token`              | none    | The App's token, from the step before. Required                                     |
-| `release-branch`     | `main`  | The branch your releases go into                                                    |
-| `integration-branch` | `dev`   | The branch your other pull requests go into                                         |
-| `skip-branches`      | none    | Branches of open pull requests that are never touched, one name or pattern per line |
-
-**With other branch names**, set the two inputs, and use the same names in the workflow's `on.push.branches`, in the environment and in the rulesets.
-
-**To skip branches**, write one pattern per line, in the syntax of [Bun.Glob](https://bun.com/docs/runtime/glob). `*` stops at a `/`, and `**` does not:
-
-```yaml
-skip-branches: |
-  bot/state
-  experiments/**
-```
-
-A pattern that starts with `!` means every branch except the ones it names, so `!main` skips nearly everything.
-
 ## In an organization
 
 The steps are the same, with these differences:
 
-- **One App can serve many repositories.** Create it in the organization's settings, and install it on the repositories you choose. Each run still gets a token for its own repository only.
+- **The App belongs to the organization.** Create it in the organization's settings, and install it on the repositories you choose. Each run gets a token for its own repository only.
 - **Keep the key in each repository's `reconcile` environment.** An organization secret cannot be limited to branches, so a workflow on any branch could read it.
 - **The bypass can be in an organization ruleset**, if your plan has them. Look for Settings, Rules in your organization, because GitHub's pages disagree on which plans do ([one](https://docs.github.com/en/organizations/managing-organization-settings/creating-rulesets-for-repositories-in-your-organization), [the other](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)). A ruleset on each repository works as well.
 
 ## What you trust with it
 
-**Anyone who can merge into `main` or `dev` controls code that runs with the App's key.** That person could change the workflow, read the key, and push to `dev` past every rule. The key keeps working after the change is reverted.
+**Anyone who can merge into `main`, `dev` or the branch that closes a version controls code that runs with the App's key.** That person could change the workflow, read the key, and push to `dev` past every rule. The key keeps working after the change is reverted.
 
 If you are the only one who can merge, that adds no risk. Before you give someone else merge access, require an approving review on every pull request into `dev`. A review rule for certain files is not enough, because the workflow file is not the only one a job reads.
 
 **To replace the key**, when someone leaves or it may have leaked: generate a new one on the App's page, replace the `APP_PRIVATE_KEY` secret, then delete the old one. To stop the App at once, take it off the bypass list or uninstall it.
-
-## When a run fails
-
-| The message says                             | What to do                                                                                                                 |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| The token input is empty                     | The environment lacks a secret, or the job does not name `environment: reconcile`                                          |
-| The token is malformed                       | Check that `token` comes from the step that creates the App's token                                                        |
-| GitHub refused the push, always bypass actor | Add the App to the bypass list of `dev`, on "Always allow" ([step 4](#4-let-the-app-push-to-dev))                          |
-| not the merge of exactly one pull request    | Something other than one pull request from `dev` moved `main`. Bring `main` into `dev` yourself, with a pull request       |
-| differs from the tree of the released head   | `main` has something `dev` never had, such as a fix made there directly. Bring it into `dev` yourself, with a pull request |
-| not a push to `main` or `dev`                | The workflow runs for another branch, or the inputs name other branches than `on.push.branches`                            |
-| is not a protected branch                    | Add a ruleset to both branches first                                                                                       |
-| is not a plain branch name                   | Use a branch name with only letters, digits, `.`, `_`, `-` and `/`, up to 200 characters                                   |
-
-Running a failed run on `main` again uses the same version of the action. If the action itself had the defect, update it on `dev`: the push to `dev` that brings the new version also repairs `main`.

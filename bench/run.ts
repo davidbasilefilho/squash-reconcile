@@ -8,9 +8,9 @@ import { join } from "node:path"
 import { $ } from "bun"
 import { Effect } from "effect"
 
+import { reconcileIn } from "../squash-reconcile/reconcile.ts"
 import { gitEnv } from "../src/git.ts"
 import type { GitHubApi, Pull } from "../src/github.ts"
-import { reconcileIn } from "../src/reconcile.ts"
 
 const env = gitEnv({ name: "Bench", email: "bench@example.com" })
 const realGit = (await $`which git`.text()).trim()
@@ -138,6 +138,7 @@ const runOnce = async (scenario: Scenario) => {
           if (found === undefined) throw new Error(`no pull ${number}`)
           return found
         }),
+      isProtected: () => Effect.sync(() => (api++, true)),
       comments: () => Effect.sync(() => (api++, [])),
       comment: () =>
         Effect.sync(() => {
