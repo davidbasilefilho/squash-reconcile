@@ -717,6 +717,59 @@ describe("guards and merging", () => {
     expect(writeRequests(github)).toEqual([])
   })
 
+  test("plan shows what an update would drop inside a list or the conditions, and apply notices it changed", async () => {
+    const check = (more: object) => ({
+      type: "required_status_checks",
+      parameters: { required_status_checks: [{ context: "ci", ...more }] },
+    })
+    const ruleset = (exclude: ReadonlyArray<string>, more: object) => ({
+      id: 1,
+      name: "main",
+      target: "branch",
+      enforcement: "active",
+      conditions: { ref_name: { include: ["refs/heads/main"], exclude: [...exclude] } },
+      rules: [check(more)],
+    })
+    const github = fakeGitHub({
+      files: {
+        ".github/settings.json": JSON.stringify({
+          rulesets: [
+            {
+              name: "main",
+              target: "branch",
+              enforcement: "disabled",
+              conditions: { ref_name: { include: ["refs/heads/main"] } },
+              rules: [check({})],
+            },
+          ],
+        }),
+      },
+      rulesets: [ruleset(["refs/heads/ma\u200Bin"], { integration_id: 15368 })],
+    })
+
+    const planned = await run(github)
+    expect(planned.summary).toContain(
+      '`required_status_checks.required_status_checks[{"context":"ci"}].integration_id`, now 15368, is not in the files',
+    )
+    expect(planned.summary).toContain(
+      '`conditions.ref_name.exclude`, now `["refs/heads/ma\\u{200b}in"]`, is not in the files',
+    )
+
+    for (const changed of [
+      ruleset(["refs/heads/ma\u200Bin"], { integration_id: 1 }),
+      ruleset([], { integration_id: 15368 }),
+    ]) {
+      github.state.rulesets = [changed]
+      github.state.requests = []
+      const applied = await run(github, {
+        SETTINGS_MODE: "apply",
+        SETTINGS_APPROVED: planned.outputs["approved"]!,
+      })
+      expect(applied.errors[0]).toContain("changed since the plan")
+      expect(writeRequests(github)).toEqual([])
+    }
+  })
+
   test("rejects unknown keys by name and unpinned remote refs without writing", async () => {
     const unknown = fakeGitHub({
       files: { ".github/settings.json": JSON.stringify({ repository: { allow_magic: true } }) },

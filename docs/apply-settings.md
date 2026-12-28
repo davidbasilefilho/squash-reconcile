@@ -198,7 +198,7 @@ Files are merged in order:
 - A ruleset with the same `name` in a later file replaces the earlier one.
 - Setting `"rulesets": null` clears all earlier rulesets. (Because `rulesets` is a list in the REST API format, a single ruleset cannot be removed by `null`; replace it by name or set its `enforcement` to `"disabled"`.)
 
-GitHub replaces a rule as a whole, so when a ruleset is updated, a parameter your files do not name is left to GitHub. `plan` lists the ones the rule has now. Name them in your files to keep them.
+GitHub replaces the rules and the conditions of a ruleset as a whole, so when a ruleset is updated, whatever your files do not name in them is left to GitHub, such as the app that a required check has to come from. `plan` lists what the ruleset has now, and `apply` stops when one of these changed after the plan. Name them in your files to keep them.
 
 ## What cannot be seen before approval
 
