@@ -46,16 +46,28 @@ squash-reconcile/        an action, with the name a repository calls it by
   action.yml             its inputs and steps
   main.ts                the entry point
   reconcile.ts           what a run decides and does
+  context.ts             the texts it writes and what its phases share
+  generated.ts           the rebuild of generated files that conflict
 release/                 another action
   releases.ts            its requests about tags and releases
   release.ts             what a run decides and does
 check-pull-request/      another action
   title.ts               the form of a title, which the Git hook checks too
   check.ts               what a run checks
+apply-settings/          another action
+  settings.ts            the settings files, and how they compare with GitHub
+  apply.ts               what a run decides and does
+clean-branches/          another action
+  clean.ts               what a run decides and does
+update-fork/             another action
+  github.ts              its requests about the original repository
+  update-fork.ts         what a run decides and does
 src/                     what the actions share
   action.ts              the checks of inputs and the errors a run shows
   git.ts                 the Git commands
   github.ts              the requests to GitHub
+  markdown.ts            the escaping of names in a summary or comment
+  template.ts            the texts a repository can change
   version.ts             the reading of a version from a file
 bench/                   the measurements of a run of squash-reconcile
 scripts/                 the check of commit titles
@@ -65,7 +77,7 @@ docs/                    the setup, and one page for each action
 
 A new action gets a folder of its own beside `squash-reconcile/`, a page in `docs/` and a row in the README's table. It has to be of use to any repository: what only one repository needs stays in that repository.
 
-The tests of a run use a stand-in for GitHub, and those of `squash-reconcile` build real Git repositories in a temporary folder, so they need no network and no token.
+The tests of a run use a stand-in for GitHub, and those of `squash-reconcile` and `update-fork` build real Git repositories in a temporary folder, so they need no network and no token.
 
 ## Titles
 
