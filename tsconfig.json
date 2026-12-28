@@ -17,6 +17,7 @@
     "release",
     "check-pull-request",
     "apply-settings",
+    "clean-branches",
     "src",
     "scripts",
     "tests",

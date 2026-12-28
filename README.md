@@ -10,12 +10,13 @@ Ready-made GitHub Actions for the routine work of a repository: checking pull re
 
 Add the ones your repository needs, each by itself:
 
-| Action                                             | What it does                                                                                                                                                          |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`squash-reconcile`](docs/squash-reconcile.md)     | Connects the history again after each squash, so releases from `dev` into `main` and your open pull requests do not show conflicts in changes that are already merged |
-| [`release`](docs/release.md)                       | Tags a commit and publishes its GitHub release with your files, once: running it again finishes what is missing and changes nothing that is published                 |
-| [`check-pull-request`](docs/check-pull-request.md) | Checks the title of a pull request and, by the rules you set, its branches and its version, and says how to fix everything it finds                                   |
-| [`apply-settings`](docs/apply-settings.md)         | Keeps the merge settings and rulesets of a repository equal to files in the repository, and changes them only after you confirm                                       |
+| Action                                             | What it does                                                                                                                                                            |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`squash-reconcile`](docs/squash-reconcile.md)     | Connects the history again after each squash, so releases from `dev` into `main` and your open pull requests do not show conflicts in changes that are already merged   |
+| [`release`](docs/release.md)                       | Tags a commit and publishes its GitHub release with your files, once: running it again finishes what is missing and changes nothing that is published                   |
+| [`check-pull-request`](docs/check-pull-request.md) | Checks the title of a pull request and, by the rules you set, its branches and its version, and says how to fix everything it finds                                     |
+| [`apply-settings`](docs/apply-settings.md)         | Keeps the merge settings and rulesets of a repository equal to files in the repository, and changes them only after you confirm                                         |
+| [`clean-branches`](docs/clean-branches.md)         | Lists branches that finished work left behind and, when turned on, deletes only the ones whose tip matches a merged pull request into the default or a protected branch |
 
 `release` and `check-pull-request` work with the token every workflow already has. `squash-reconcile` needs a GitHub App of your own, because that token may not push to a protected branch and its pushes start no checks.
 

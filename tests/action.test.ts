@@ -76,6 +76,14 @@ const actions: ReadonlyArray<[string, Record<string, string>]> = [
       SETTINGS_ALWAYS_ASK: "always-ask",
     },
   ],
+  [
+    "clean-branches",
+    {
+      CLEAN_TOKEN: "token",
+      CLEAN_KEEP: "keep",
+      CLEAN_DELETE: "delete",
+    },
+  ],
 ]
 
 describe.each(actions)("%s", (name, variables) => {
