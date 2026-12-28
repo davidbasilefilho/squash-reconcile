@@ -1,11 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises"
+import { appendFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 
 import { $ } from "bun"
-import { Console, Data, Effect, Option } from "effect"
+import { Console, Effect, Option } from "effect"
 
-import { isPlainBranch, readRepository, readToken, Usage } from "../src/action.ts"
+import { isPlainBranch, readFlag, readRepository, readToken, Usage } from "../src/action.ts"
 import {
   authHeaderSecret,
   botIdentity,
@@ -24,71 +24,39 @@ import {
   mergePreferOurs,
   parentsOf,
   push,
-  treeOf,
   textOf,
+  treeOf,
 } from "../src/git.ts"
-import { type ApiError, type GitHubApi, makeGitHub, type Pull } from "../src/github.ts"
-
-/** A reconciliation cannot proceed safely; the run fails so a person looks at it. */
-export class ReconcileError extends Data.TaggedError("ReconcileError")<{
-  readonly detail: string
-}> {
-  /** The description shown to the user. */
-  override get message() {
-    return this.detail
-  }
-}
-
-/** Every way a reconciliation step can fail. */
-export type Failure = ReconcileError | GitError | ApiError
+import { type ApiError, makeGitHub, type Pull } from "../src/github.ts"
+import {
+  type Branches,
+  conflictComment,
+  conflictMarker,
+  type Context,
+  countOf,
+  type Failure,
+  footer,
+  ineligible,
+  listByFolder,
+  type PullOutcome,
+  type RebuildTarget,
+  ReconcileError,
+  releaseSources,
+  setupDocs,
+  writtenFiles,
+} from "./context.ts"
+import {
+  applyRebuilds,
+  artifactName,
+  buildDirFor,
+  buildGenerated,
+  decodeRebuildTarget,
+  decodeRebuildTargets,
+} from "./generated.ts"
 
 const fail = (detail: string) => Effect.fail(new ReconcileError({ detail }))
 
-/** Where the one-time setup is described; error messages point there. */
-export const setupDocs = "https://github.com/davidbasilefilho/worker-app/blob/main/docs/setup.md"
-
-/**
- * The long-lived branches. Pull requests squash into `integration`, and `integration` squashes into
- * `release` through a release pull request. With `stabilization`, `integration` first squashes into
- * that branch, which takes the last fixes of a version while `integration` moves on to the next
- * one, and the release comes from there.
- */
-export interface Branches {
-  readonly release: string
-  readonly integration: string
-  readonly stabilization?: string
-}
-
-/** What a reconciliation needs: the clone, GitHub, the branches and the link back to the run. */
-export interface Context {
-  readonly repository: string
-  readonly repo: GitRepo
-  readonly api: GitHubApi
-  readonly branches: Branches
-  /** Glob patterns of pull request branches that are never updated, matched with `Bun.Glob`. */
-  readonly skip: ReadonlyArray<string>
-  readonly runUrl?: string
-  /**
-   * Runs once per push attempt, after the reconcile commit exists and before the push, which is
-   * where a real race with another push lands. A run leaves it unset; tests use it to move the
-   * branch at that moment.
-   */
-  readonly beforePush?: Effect.Effect<void>
-  /**
-   * The branch heads this run already fetched, by name (undefined: the remote has no such branch).
-   * A head is fetched again only after a push showed it moved; see `withHeads`.
-   */
-  readonly heads?: Map<string, string | undefined>
-}
-
 const fullSha = /^[0-9a-f]{40}$/
-
-const project = "[squash-reconcile](https://github.com/davidbasilefilho/worker-app)"
-
-const footer = (ctx: Context) =>
-  ctx.runUrl === undefined
-    ? `Posted by ${project}.`
-    : `Posted by ${project} in [this run](${ctx.runUrl}).`
 
 /** A branch's head: the one this run fetched, or a fetch of it when there is none. */
 const headOf = (ctx: Context, name: string) =>
@@ -127,10 +95,6 @@ export type ReleaseOutcome =
 
 /** How many times a merge is built again on a branch that moved before the push. */
 const pushAttempts = 3
-
-/** The branches a release can come from: the stabilization branch, when there is one, comes first. */
-const releaseSources = ({ integration, stabilization }: Branches) =>
-  stabilization === undefined ? [integration] : [stabilization, integration]
 
 /** The one merged release pull request whose result is the release branch's head. */
 const releasePull = (ctx: Context, head: string) =>
@@ -378,21 +342,6 @@ const finishMerge = (ctx: Context, script: string, merged: string, target: strin
     removeFolder,
   )
 
-/**
- * The files of `files` that a person wrote: all but those `.gitattributes` marks as
- * `linguist-generated`, the mark GitHub reads too. A build writes those again, so whose lines they
- * kept says nothing to a reader.
- */
-const writtenFiles = (repo: GitRepo, commit: string, files: ReadonlyArray<string>) =>
-  Effect.gen(function* () {
-    if (files.length === 0) return files
-    const attribute = "linguist-generated"
-    const args = ["check-attr", `--source=${commit}`, "-z", attribute, "--", ...files]
-    // Three fields for each file: its path, the attribute and the value.
-    const fields = (yield* gitOut(repo, args)).split("\0")
-    return files.filter((_, index) => !/^(set|true)$/.test(fields[index * 3 + 2] ?? ""))
-  })
-
 /** The comment on a pull request whose change met other changes on the integration branch. */
 const keptComment = (ctx: Context, change: KeptConflict) => {
   const { integration } = ctx.branches
@@ -491,66 +440,30 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
     )
   })
 
-// --- integration into open pull requests ----------------------------------------------------
-
-/** What happened to one open pull request. */
-export interface PullOutcome {
-  readonly number: number
-  readonly branch: string
-  readonly result:
-    | "up-to-date"
-    | "mergeable"
-    | "merged"
-    | "ours"
-    | "conflict"
-    | "conflict-known"
-    | "skipped"
-    | "failed"
-  readonly detail: string
-}
+// --- integration or stabilization into open pull requests -----------------------------------
 
 /**
- * Why a pull request is left alone, or undefined when it is a same-repository pull request into the
- * integration branch whose branch may be updated.
- */
-const ineligible = (ctx: Context, pull: Pull): string | undefined => {
-  const { release, integration, stabilization } = ctx.branches
-  const branch = pull.head.ref
-  if (pull.state !== "open" || pull.base.ref !== integration)
-    return `not an open pull request into ${integration}`
-  if (pull.head.repo === null || pull.head.repo.id !== pull.base.repo?.id)
-    return "its branch is not in this repository"
-  if (!isPlainBranch(branch)) return "its branch name is not a plain branch name"
-  if (branch === release || branch === integration || branch === stabilization)
-    return "its branch is one of the long-lived branches"
-  if (ctx.skip.some((pattern) => new Bun.Glob(pattern).match(branch)))
-    return "its branch matches skip-branches"
-  return undefined
-}
-
-/**
- * Decides whether a conflicting merge of the integration branch into a branch is only the squash's
- * doing. That holds when every commit the integration branch gained since the branch diverged is a
- * content-free merge or the exact squash of a merged pull request whose head the branch already
- * contains: the tree of the squash commit equals Git's own merge of that head onto the squash's
- * parent. Keeping the branch's tree is then right, and a later squash of the branch carries only
- * its own changes.
+ * Decides whether a conflicting merge of `targetBranch` into a branch is only the squash's doing.
+ * That holds when every commit `targetBranch` gained since the branch diverged is a content-free
+ * merge or the exact squash of a merged pull request whose head the branch already contains: the
+ * tree of the squash commit equals Git's own merge of that head onto the squash's parent. Keeping
+ * the branch's tree is then right, and a later squash of the branch carries only its own changes.
  */
 const squashOnlyConflict = (
   ctx: Context,
   tip: string,
   target: string,
   merged: ReadonlyArray<Pull>,
+  targetBranch: string,
 ) =>
   Effect.gen(function* () {
     const repo = ctx.repo
-    const integration = ctx.branches.integration
     const base = yield* gitOut(repo, ["merge-base", tip, target])
     const chain = (yield* gitOut(repo, ["rev-list", "--first-parent", "--max-count=200", target]))
       .split("\n")
       .filter((line) => line !== "")
     const index = chain.indexOf(base)
-    if (index <= 0) return `${integration}'s new history is not on its first-parent line`
+    if (index <= 0) return `${targetBranch}'s new history is not on its first-parent line`
     for (const commit of chain.slice(0, index)) {
       const parents = yield* parentsOf(repo, commit)
       const [parent] = parents
@@ -565,7 +478,7 @@ const squashOnlyConflict = (
       if (squashed === undefined || !fullSha.test(squashed.head.sha))
         return `${commit} is not the squash of a known pull request`
       if (!(yield* isAncestor(repo, squashed.head.sha, tip)))
-        return `the branch does not contain #${squashed.number}, which ${integration} gained in ${commit}`
+        return `the branch does not contain #${squashed.number}, which ${targetBranch} gained in ${commit}`
       const result = yield* git(repo, ["merge-tree", "--write-tree", parent, squashed.head.sha])
       if (result.code !== 0 || result.stdout.split("\n")[0] !== tree)
         return `${commit} is not the exact squash of #${squashed.number}`
@@ -599,128 +512,56 @@ const holdsSquashedWork = (
     return false
   })
 
-/**
- * The hidden marker of the conflict comment: it covers the conflicting files and the branch tip, so
- * a rerun on the same branch does not post again, while a branch the author pushed to and that
- * conflicts again gets a new comment.
- */
-const conflictMarker = (tip: string, files: ReadonlyArray<string>) => {
-  const hasher = new Bun.CryptoHasher("sha256")
-  hasher.update([tip, ...[...files].sort()].join("\0"))
-  return `<!-- squash-reconcile-conflict:${hasher.digest("hex").slice(0, 16)} -->`
-}
-
-/**
- * The most folders and files of a folder the comment names, and the longest name: the comment stays
- * readable on a phone and far below GitHub's 65536 characters.
- */
-const maxShownFolders = 8
-const maxShownFiles = 5
-const maxShownName = 200
-
-const safeName = (name: string) => {
-  const chars = Array.from(name, (char) =>
-    char === "`" || char < " " || char === "\u007f" ? "?" : char,
-  )
-  return chars.length > maxShownName
-    ? `${chars.slice(0, maxShownName).join("")}...`
-    : chars.join("")
-}
-
-const countOf = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
-
-/**
- * The files as a Markdown list with one entry per folder, so a long path is written once. The
- * folders with the fewest files come first: a file someone wrote is not lost under a folder of
- * generated ones.
- */
-const listByFolder = (files: ReadonlyArray<string>) => {
-  const folders = Map.groupBy(files, (file) => file.slice(0, file.lastIndexOf("/") + 1))
-  const sorted = [...folders].sort(([, one], [, other]) => one.length - other.length)
-  const shown = sorted.slice(0, maxShownFolders).map(([folder, paths]) => {
-    const names = paths
-      .slice(0, maxShownFiles)
-      .map((path) => `\`${safeName(path.slice(folder.length))}\``)
-    if (paths.length > names.length) names.push(`and ${paths.length - names.length} more`)
-    const title = folder === "" ? "Top folder" : `\`${safeName(folder.slice(0, -1))}\``
-    return `- **${title}** (${countOf(paths.length, "file")})<br>${names.join(", ")}`
-  })
-  const rest = sorted.slice(maxShownFolders)
-  if (rest.length > 0) {
-    const count = rest.reduce((sum, [, paths]) => sum + paths.length, 0)
-    shown.push(`- and ${countOf(count, "file")} in ${countOf(rest.length, "more folder")}`)
-  }
-  return shown
-}
-
-/**
- * The one comment a conflicting pull request gets; the marker keeps a rerun from posting it again.
- * It is often read in an email on a phone, so it says what happened and what to do in short parts,
- * with nothing that needs GitHub's own page to fold or style it.
- */
-export const conflictComment = (
-  ctx: Context,
-  branch: string,
-  files: ReadonlyArray<string>,
-  marker: string,
-) => {
-  const integration = ctx.branches.integration
-  return [
-    `### This pull request conflicts with \`${integration}\``,
-    "",
-    `Both changed the same parts of **${countOf(files.length, "file")}**. Your branch is as you left it.`,
-    "",
-    ...listByFolder(files),
-    "",
-    "**To fix it**, run this, resolve the conflicts, then commit and push:",
-    "",
-    "```sh",
-    "git fetch origin",
-    `git switch ${branch}`,
-    `git merge origin/${integration}`,
-    "```",
-    "",
-    footer(ctx),
-    marker,
-  ].join("\n")
-}
-
 const updatePull = (
   ctx: Context & { readonly heads: Map<string, string | undefined> },
   pull: Pull,
   mergedPulls: Effect.Effect<ReadonlyArray<Pull>, ApiError>,
+  targetBranch: string,
 ) =>
   Effect.gen(function* () {
     const repo = ctx.repo
-    const integration = ctx.branches.integration
     const branch = pull.head.ref
-    const outcome = (result: PullOutcome["result"], detail: string): PullOutcome => ({
+    const outcome = (
+      result: PullOutcome["result"],
+      detail: string,
+      rebuild?: RebuildTarget,
+    ): PullOutcome => ({
       number: pull.number,
       branch,
       result,
       detail,
+      ...(rebuild === undefined ? {} : { rebuild }),
     })
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const target = yield* needBranch(ctx, integration)
+      const target = yield* needBranch(ctx, targetBranch)
       const tip = yield* headOf(ctx, branch)
       if (tip === undefined) return outcome("skipped", "its branch no longer exists")
       if (yield* isAncestor(repo, target, tip))
-        return outcome("up-to-date", `already holds ${integration} ${target}`)
+        return outcome("up-to-date", `already holds ${targetBranch} ${target}`)
 
-      const message = `Merge branch '${integration}' into ${branch}`
+      const message = `Merge branch '${targetBranch}' into ${branch}`
       const attemptMerge = yield* merge(repo, tip, target, message)
       let result: "merged" | "ours"
       let commit: string
       if (attemptMerge._tag === "Merged") {
-        // GitHub tests and merges the pull request as its merge with the integration branch, so a
-        // push here would only start its checks again.
+        // GitHub tests and merges the pull request as its merge with the target branch, so a push
+        // here would only start its checks again.
         if (!(yield* holdsSquashedWork(ctx, tip, target, yield* mergedPulls)))
           return outcome("mergeable", "merges cleanly as it is")
         result = "merged"
         commit = attemptMerge.commit
       } else {
-        const reason = yield* squashOnlyConflict(ctx, tip, target, yield* mergedPulls)
+        const reason = yield* squashOnlyConflict(ctx, tip, target, yield* mergedPulls, targetBranch)
         if (reason !== undefined) {
+          if (ctx.rebuildGenerated === true) {
+            const nonGenerated = yield* writtenFiles(repo, target, attemptMerge.files)
+            if (nonGenerated.length === 0)
+              return outcome(
+                "rebuild",
+                `conflicts only in generated files (${attemptMerge.files.join(", ")}); queued for rebuild`,
+                { number: pull.number, base: targetBranch, baseSha: target, branch, headSha: tip },
+              )
+          }
           const marker = conflictMarker(tip, attemptMerge.files)
           const comments = yield* ctx.api.comments(pull.number)
           if (comments.some((comment) => comment.body?.includes(marker) === true))
@@ -730,7 +571,7 @@ const updatePull = (
             )
           yield* ctx.api.comment(
             pull.number,
-            conflictComment(ctx, branch, attemptMerge.files, marker),
+            conflictComment(ctx, branch, attemptMerge.files, marker, targetBranch),
           )
           return outcome(
             "conflict",
@@ -744,10 +585,10 @@ const updatePull = (
       }
 
       // The pull request may have changed while the merge was prepared: push only to the same open
-      // pull request into the integration branch. The push itself is never forced, so a branch that
+      // pull request into the target branch. The push itself is never forced, so a branch that
       // moved is refused.
       const fresh = yield* ctx.api.pull(pull.number)
-      const changed = ineligible(ctx, fresh)
+      const changed = ineligible(ctx, fresh, targetBranch)
       if (changed !== undefined || fresh.head.ref !== branch)
         return outcome("skipped", `changed while it was updated: ${changed ?? "other branch"}`)
       const pushed = yield* push(repo, commit, branch, tip)
@@ -760,38 +601,52 @@ const updatePull = (
       if (pushed._tag === "Refused") return outcome("failed", `push refused: ${pushed.detail}`)
       yield* Console.log(`#${pull.number}: ${branch} moved (attempt ${attempt}); deciding again`)
       ctx.heads.delete(branch)
-      ctx.heads.delete(integration)
+      ctx.heads.delete(targetBranch)
     }
     return outcome(
       "failed",
-      `its branch kept moving; the next squash into ${integration} tries again`,
+      `its branch kept moving; the next squash into ${targetBranch} tries again`,
     )
   })
 
 /**
- * After a squash into the integration branch, keeps every open same-repository pull request into it
- * mergeable. One that merges cleanly is left alone, unless its branch holds the squashed commits:
- * then the integration branch is merged into it. When the conflict is only the squash's own (see
- * `squashOnlyConflict`) the branch keeps its tree, and any other conflict leaves the branch
- * untouched and comments once. The work is driven by the current open pull requests, so reruns and
- * skipped events converge.
+ * After a squash into `targetBranch` (by default the integration branch), keeps every open
+ * same-repository pull request into it mergeable. One that merges cleanly is left alone, unless its
+ * branch holds the squashed commits: then `targetBranch` is merged into it. When the conflict is
+ * only the squash's own (see `squashOnlyConflict`) the branch keeps its tree. When
+ * `rebuildGenerated` is enabled and only `linguist-generated` files (per `targetBranch`'s
+ * `.gitattributes`) conflict, the pull request is queued for the separate build job. Any other
+ * conflict leaves the branch untouched and comments once.
  */
-export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyArray<Pull>) =>
+export const reconcileIntegrationIntoPulls = (
+  base: Context,
+  listed?: ReadonlyArray<Pull>,
+  targetBranch = base.branches.integration,
+) =>
   Effect.gen(function* () {
-    const integration = base.branches.integration
-    const pulls = listed ?? (yield* base.api.openPulls(integration))
-    // One fetch for the integration branch and every branch that may be updated.
-    const ctx = yield* withHeads(base, [
-      integration,
-      ...pulls.filter((pull) => ineligible(base, pull) === undefined).map((pull) => pull.head.ref),
-    ])
-    yield* needBranch(ctx, integration)
-    // Read only when a branch lacks the integration branch, and then once.
+    const pulls = listed ?? (yield* base.api.openPulls(targetBranch))
+    const eligible = pulls.filter((pull) => ineligible(base, pull, targetBranch) === undefined)
+    // One fetch for the target branch and every branch that may be updated.
+    const ctx = yield* withHeads(base, [targetBranch, ...eligible.map((pull) => pull.head.ref)])
+    const tip = yield* headOf(ctx, targetBranch)
+    if (tip === undefined) {
+      if (targetBranch === base.branches.stabilization) return [] as ReadonlyArray<PullOutcome>
+      return yield* fail(`The branch ${targetBranch} does not exist on origin`)
+    }
+    if (
+      targetBranch === base.branches.stabilization &&
+      eligible.length > 0 &&
+      !(yield* ctx.api.isProtected(targetBranch))
+    )
+      return yield* fail(
+        `${targetBranch} is not a protected branch; protect every long-lived branch before running the reconcile (${setupDocs})`,
+      )
+    // Read only when a branch lacks the target branch, and then once.
     let merged: ReadonlyArray<Pull> | undefined
     const mergedPulls = Effect.suspend(() =>
       merged !== undefined
         ? Effect.succeed(merged)
-        : ctx.api.mergedPulls(integration).pipe(
+        : ctx.api.mergedPulls(targetBranch).pipe(
             Effect.tap((found) =>
               Effect.sync(() => {
                 merged = found
@@ -801,7 +656,7 @@ export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyAr
     )
     const outcomes: PullOutcome[] = []
     for (const pull of pulls) {
-      const reason = ineligible(ctx, pull)
+      const reason = ineligible(ctx, pull, targetBranch)
       if (reason !== undefined) {
         outcomes.push({
           number: pull.number,
@@ -812,7 +667,7 @@ export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyAr
         continue
       }
       outcomes.push(
-        yield* updatePull(ctx, pull, mergedPulls).pipe(
+        yield* updatePull(ctx, pull, mergedPulls, targetBranch).pipe(
           Effect.catch((error: Failure) =>
             Effect.succeed<PullOutcome>({
               number: pull.number,
@@ -842,43 +697,57 @@ export const reconcileIntegrationIntoPulls = (base: Context, listed?: ReadonlyAr
  * After a push to the integration or the stabilization branch: first makes the release branch an
  * ancestor of the one it came from when it is not (the same `reconcileReleaseIntoIntegration`, with
  * every guard), then brings the stabilization branch into the integration branch, then brings the
- * open pull requests up to date. A rerun on the release branch repeats that run's own workflow and
- * action version; healing here lets the next push to the integration branch restore ancestry with a
- * fixed one. Every step runs even when an earlier one fails, and the run fails if any did.
+ * open pull requests into each of those branches up to date. Returns any pull requests queued for
+ * the separate generated-file rebuild job. Every step runs even when an earlier one fails, and the
+ * run fails if any did.
  */
 export const reconcileIntegration = (ctx: Context) =>
   Effect.gen(function* () {
     const { release, integration, stabilization } = ctx.branches
+    const targets = releaseSources(ctx.branches)
     const settle = <A>(step: Effect.Effect<A, Failure>) =>
       step.pipe(
-        Effect.as(undefined),
-        Effect.catch((error: Failure) => Effect.succeed(error.message)),
+        Effect.map((value) => ({ value, failure: undefined as string | undefined })),
+        Effect.catch((error: Failure) =>
+          Effect.succeed({ value: undefined as A | undefined, failure: error.message }),
+        ),
       )
-    // The open pull requests are listed first, so one fetch brings every branch the steps read.
+    // Open pull requests are listed first, so one fetch brings every branch the steps read.
     // When listing or fetching fails here, each step reads for itself and reports the failure.
-    const listed = Option.getOrUndefined(yield* ctx.api.openPulls(integration).pipe(Effect.option))
-    const shared = yield* withHeads(ctx, [
-      release,
-      ...releaseSources(ctx.branches),
-      ...(listed ?? [])
-        .filter((pull) => ineligible(ctx, pull) === undefined)
-        .map((pull) => pull.head.ref),
-    ]).pipe(Effect.orElseSucceed(() => ctx))
-    const releaseFailure = yield* settle(reconcileReleaseIntoIntegration(shared))
-    const stabilizationFailure = yield* settle(reconcileStabilizationIntoIntegration(shared))
-    const pullsFailure = yield* settle(reconcileIntegrationIntoPulls(shared, listed))
+    const listedByTarget = new Map<string, ReadonlyArray<Pull> | undefined>()
+    const eligibleBranches: string[] = []
+    for (const target of targets) {
+      const listed = Option.getOrUndefined(yield* ctx.api.openPulls(target).pipe(Effect.option))
+      listedByTarget.set(target, listed)
+      for (const pull of listed ?? [])
+        if (ineligible(ctx, pull, target) === undefined) eligibleBranches.push(pull.head.ref)
+    }
+    const shared = yield* withHeads(ctx, [release, ...targets, ...eligibleBranches]).pipe(
+      Effect.orElseSucceed(() => ctx),
+    )
+    const releaseStep = yield* settle(reconcileReleaseIntoIntegration(shared))
+    const stabilizationStep = yield* settle(reconcileStabilizationIntoIntegration(shared))
+    const rebuilds: RebuildTarget[] = []
+    const pullFailures: string[] = []
+    for (const target of targets) {
+      const step = yield* settle(
+        reconcileIntegrationIntoPulls(shared, listedByTarget.get(target), target),
+      )
+      if (step.failure !== undefined) pullFailures.push(step.failure)
+      for (const entry of step.value ?? [])
+        if (entry.rebuild !== undefined) rebuilds.push(entry.rebuild)
+    }
     const failures = [
-      ...(releaseFailure === undefined
+      ...(releaseStep.failure === undefined
         ? []
-        : [
-            `${release} is not an ancestor of ${releaseSources(ctx.branches).join(" or ")}: ${releaseFailure}`,
-          ]),
-      ...(stabilizationFailure === undefined
+        : [`${release} is not an ancestor of ${targets.join(" or ")}: ${releaseStep.failure}`]),
+      ...(stabilizationStep.failure === undefined
         ? []
-        : [`${stabilization} is not an ancestor of ${integration}: ${stabilizationFailure}`]),
-      ...(pullsFailure === undefined ? [] : [pullsFailure]),
+        : [`${stabilization} is not an ancestor of ${integration}: ${stabilizationStep.failure}`]),
+      ...pullFailures,
     ]
     if (failures.length > 0) return yield* fail(failures.join("; "))
+    return rebuilds as ReadonlyArray<RebuildTarget>
   })
 
 // --- where the merges run -------------------------------------------------------------------
@@ -931,7 +800,9 @@ export const reconcileIn = (
 ) =>
   withClone(base, tempRoot, originUrl, (repo) =>
     mode === "release"
-      ? Effect.asVoid(reconcileReleaseIntoIntegration({ ...ctx, repo }))
+      ? reconcileReleaseIntoIntegration({ ...ctx, repo }).pipe(
+          Effect.as([] as ReadonlyArray<RebuildTarget>),
+        )
       : reconcileIntegration({ ...ctx, repo }),
   )
 
@@ -941,11 +812,19 @@ export const reconcileIn = (
 const maxSkipPatterns = 50
 const maxSkipPattern = 200
 
+/** Which job of a reconcile workflow is running: `reconcile`, `build` or `push`. */
+export type Phase = "reconcile" | "build" | "push"
+
 /** The checked inputs of a run. */
 export interface Inputs {
+  readonly phase: Phase
   readonly mode: Mode
   readonly branches: Branches
   readonly skip: ReadonlyArray<string>
+  readonly rebuildGenerated: boolean
+  readonly buildCommand?: string
+  readonly buildTarget?: RebuildTarget
+  readonly rebuilds?: ReadonlyArray<RebuildTarget>
   readonly token: string
   readonly repository: string
   readonly runUrl?: string
@@ -953,12 +832,11 @@ export interface Inputs {
 }
 
 /**
- * Reads and checks the inputs from the environment the action sets: `RECONCILE_TOKEN` (the GitHub
- * App installation token), `RECONCILE_RELEASE_BRANCH` and `RECONCILE_INTEGRATION_BRANCH` (default
- * `main` and `dev`), `RECONCILE_STABILIZATION_BRANCH` (default none), `RECONCILE_SKIP_BRANCHES`
- * (one glob per line), `GITHUB_REF` (the pushed branch, which picks the mode), `GITHUB_REPOSITORY`,
- * and optionally `GITHUB_SERVER_URL` and `GITHUB_RUN_ID` for the link in comments and `RUNNER_TEMP`
- * for the folder of the clone.
+ * Reads and checks the inputs from the environment the action sets: `RECONCILE_TOKEN`,
+ * `RECONCILE_RELEASE_BRANCH`, `RECONCILE_INTEGRATION_BRANCH`, `RECONCILE_STABILIZATION_BRANCH`,
+ * `RECONCILE_SKIP_BRANCHES`, `RECONCILE_REBUILD_GENERATED`, `RECONCILE_PHASE`,
+ * `RECONCILE_BUILD_COMMAND`, `RECONCILE_REBUILDS`, and the runner environment (`GITHUB_REF`,
+ * `GITHUB_REPOSITORY`, `GITHUB_REF_PROTECTED`, `RUNNER_TEMP`, `GITHUB_RUN_ID`).
  */
 export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
@@ -967,6 +845,12 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       const value = (env[name] ?? "").trim()
       return value === "" ? fallback : value
     }
+
+    const phaseRaw = input("RECONCILE_PHASE", "reconcile")
+    if (phaseRaw !== "reconcile" && phaseRaw !== "build" && phaseRaw !== "push")
+      return yield* usage(`phase must be reconcile, build or push, not ${JSON.stringify(phaseRaw)}`)
+    const phase: Phase = phaseRaw
+
     const release = input("RECONCILE_RELEASE_BRANCH", "main")
     const integration = input("RECONCILE_INTEGRATION_BRANCH", "dev")
     const stabilization = input("RECONCILE_STABILIZATION_BRANCH", "") || undefined
@@ -996,26 +880,34 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     if (skip.some((pattern) => pattern.length > maxSkipPattern))
       return yield* usage(`a skip-branches pattern is longer than ${maxSkipPattern} characters`)
 
+    const rebuildGenerated = yield* readFlag(
+      "rebuild-generated",
+      input("RECONCILE_REBUILD_GENERATED", "false"),
+    )
+
     const ref = env["GITHUB_REF"] ?? ""
-    const mode: Mode | undefined =
+    const detectedMode: Mode | undefined =
       ref === `refs/heads/${release}`
         ? "release"
         : releaseSources(branches).some((branch) => ref === `refs/heads/${branch}`)
           ? "integration"
           : undefined
-    if (mode === undefined)
+    if (phase !== "build" && detectedMode === undefined)
       return yield* usage(
         `The run is for ${ref || "no ref"}, not a push to ${[release, ...releaseSources(branches)].join(" or ")}; run the action on pushes to those ${stabilization === undefined ? "two" : "three"} branches only`,
       )
+    const mode: Mode = detectedMode ?? "integration"
 
     const token = yield* readToken(
       env["RECONCILE_TOKEN"],
-      `The token input is empty. It must be a GitHub App installation token: the workflow token cannot push past the ${integration} ruleset or start the required checks (${setupDocs})`,
+      phase === "build"
+        ? "The token input is empty. Pass github.token (with contents: read) for the build phase"
+        : `The token input is empty. It must be a GitHub App installation token: the workflow token cannot push past the ${integration} ruleset or start the required checks (${setupDocs})`,
     )
     const repository = yield* readRepository(env)
-    // GitHub sets it on every run; the reconcile writes with a bypass key, so only for a branch
-    // that a ruleset or branch protection guards.
-    if (env["GITHUB_REF_PROTECTED"] === "false")
+    // GitHub sets it on every run; phases that write with a bypass key run only for a branch that a
+    // ruleset or branch protection guards.
+    if (phase !== "build" && env["GITHUB_REF_PROTECTED"] === "false")
       return yield* usage(
         `${ref.slice("refs/heads/".length)} is not a protected branch; protect every long-lived branch before running the reconcile (${setupDocs})`,
       )
@@ -1027,14 +919,32 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     const runUrl = /^[0-9]{1,20}$/.test(runId)
       ? `https://github.com/${repository}/actions/runs/${runId}`
       : undefined
+
+    let buildCommand: string | undefined
+    let buildTarget: RebuildTarget | undefined
+    let rebuilds: ReadonlyArray<RebuildTarget> | undefined
+
+    if (phase === "build") {
+      buildCommand = (env["RECONCILE_BUILD_COMMAND"] ?? "").trim()
+      if (buildCommand === "") return yield* usage("build-command is required when phase is build")
+      buildTarget = yield* decodeRebuildTarget((env["RECONCILE_REBUILDS"] ?? "").trim())
+    }
+    if (phase === "push")
+      rebuilds = yield* decodeRebuildTargets((env["RECONCILE_REBUILDS"] ?? "").trim())
+
     return {
+      phase,
       mode,
       branches,
       skip,
+      rebuildGenerated,
       token,
       repository,
       tempRoot,
       ...(runUrl === undefined ? {} : { runUrl }),
+      ...(buildCommand === undefined ? {} : { buildCommand }),
+      ...(buildTarget === undefined ? {} : { buildTarget }),
+      ...(rebuilds === undefined ? {} : { rebuilds }),
     } satisfies Inputs
   })
 
@@ -1047,28 +957,53 @@ export const gitAccess = (token: string): Omit<GitRepo, "dir"> => ({
   auth: gitEnv(botIdentity, token),
 })
 
+/** Writes one single-line step output `name=value` to `file`, which GitHub reads when the step ends. */
+export const writeStepOutput = (file: string, name: string, value: string) =>
+  Effect.tryPromise({
+    try: () => appendFile(file, `${name}=${value}\n`),
+    catch: () =>
+      new ReconcileError({
+        detail: `The step succeeded, but its ${name} output could not be written`,
+      }),
+  })
+
 /**
- * Runs the reconciliation the environment asks for (see `readInputs`) in a new clone of
- * `https://github.com/<repository>`, and reports a failure as a workflow error with exit code 1.
+ * Runs the phase the environment asks for (see `readInputs`) in a new clone of
+ * `https://github.com/<repository>`, writes step outputs to `GITHUB_OUTPUT`, and reports a failure
+ * as a workflow error with exit code 1.
  */
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
     yield* Console.log(`::add-mask::${inputs.token}`)
     yield* Console.log(`::add-mask::${authHeaderSecret(inputs.token)}`)
-    yield* reconcileIn(
-      inputs.mode,
-      {
-        repository: inputs.repository,
-        api: makeGitHub({ repository: inputs.repository, token: inputs.token }),
-        branches: inputs.branches,
-        skip: inputs.skip,
-        ...(inputs.runUrl === undefined ? {} : { runUrl: inputs.runUrl }),
-      },
-      gitAccess(inputs.token),
-      inputs.tempRoot,
-      `https://github.com/${inputs.repository}.git`,
-    )
+    const originUrl = `https://github.com/${inputs.repository}.git`
+    const access = gitAccess(inputs.token)
+    const output = env["GITHUB_OUTPUT"] ?? ""
+    if (inputs.phase === "build") {
+      const target = inputs.buildTarget!
+      yield* withClone(access, inputs.tempRoot, originUrl, (repo) =>
+        buildGenerated(repo, target, inputs.buildCommand!, buildDirFor(inputs.tempRoot)),
+      )
+      if (output !== "") yield* writeStepOutput(output, "artifact", artifactName(target.number))
+      return
+    }
+    const baseCtx = {
+      repository: inputs.repository,
+      api: makeGitHub({ repository: inputs.repository, token: inputs.token }),
+      branches: inputs.branches,
+      skip: inputs.skip,
+      rebuildGenerated: inputs.rebuildGenerated,
+      ...(inputs.runUrl === undefined ? {} : { runUrl: inputs.runUrl }),
+    }
+    if (inputs.phase === "push") {
+      yield* withClone(access, inputs.tempRoot, originUrl, (repo) =>
+        applyRebuilds({ ...baseCtx, repo }, inputs.rebuilds!, buildDirFor(inputs.tempRoot)),
+      )
+      return
+    }
+    const rebuilds = yield* reconcileIn(inputs.mode, baseCtx, access, inputs.tempRoot, originUrl)
+    if (output !== "") yield* writeStepOutput(output, "rebuilds", JSON.stringify(rebuilds))
   }).pipe(
     Effect.catch((error: Failure | Usage) =>
       Console.error(`::error::${error._tag}: ${error.message.replace(/\s+/g, " ")}`).pipe(
