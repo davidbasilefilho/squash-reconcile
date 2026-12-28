@@ -8,7 +8,7 @@ import { Effect } from "effect"
 
 import { gitEnv, type GitRepo } from "../src/git.ts"
 import { inlineCode } from "../src/markdown.ts"
-import { makeUpstream, type UpstreamApi, type UpstreamPull } from "./github.ts"
+import { makeUpstream, type MergedInfo, type UpstreamApi } from "./github.ts"
 import { type Context, gitAccess, readInputs, runIn } from "./update-fork.ts"
 
 const authorA = { name: "Alice", email: "alice@example.com" }
@@ -89,16 +89,19 @@ const hasRef = async (bare: string, ref: string) =>
 
 const showFile = (bare: string, ref: string, path: string) => g(bare, ["show", `${ref}:${path}`])
 
+const emptyMerged: MergedInfo = { commits: new Map(), pulls: new Map() }
+
 const fakeUpstream = (
   options: {
     latestRelease?: (pattern: string) => string | undefined
     defaultBranch?: string
-    mergedPulls?: (branch: string) => ReadonlyArray<UpstreamPull>
+    mergedInfo?: (commits: ReadonlyArray<string>, pullNumbers: ReadonlyArray<number>) => MergedInfo
   } = {},
 ): UpstreamApi => ({
   latestRelease: (pattern) => Effect.succeed(options.latestRelease?.(pattern)),
   defaultBranch: () => Effect.succeed(options.defaultBranch ?? "main"),
-  mergedPulls: (_owner, _repo, branch) => Effect.succeed(options.mergedPulls?.(branch) ?? []),
+  mergedInfo: (commits, pullNumbers) =>
+    Effect.succeed(options.mergedInfo?.(commits, pullNumbers) ?? emptyMerged),
 })
 
 const runCompose = (
@@ -255,60 +258,94 @@ describe("update-fork", () => {
     expect(allowed.summary).toContain("app.txt")
   })
 
-  test("drops a patch when applying it changes nothing or when upstream merged its pull request", async () => {
+  test("drops a patch when applying it changes nothing, when upstream merged its commits from another branch or its pull-suffix PR, and keeps only unmerged tail commits", async () => {
     const box = await sandbox()
-    const base = await commit(box.upstreamWork, { "a.txt": "0\n", "b.txt": "0\n" }, "initial")
+    const base = await commit(
+      box.upstreamWork,
+      { "a.txt": "0\n", "b.txt": "0\n", "c.txt": "0\n", "d1.txt": "0\n", "d2.txt": "0\n" },
+      "initial",
+    )
     await g(box.upstreamWork, ["push", "-q", "origin", "main"])
 
     await g(box.forkWork, ["fetch", "-q", box.upstream, "main"])
     await g(box.forkWork, ["reset", "-q", "--hard", base])
     await g(box.forkWork, ["checkout", "-q", "-b", "patches/01-same"])
     await commit(box.forkWork, { "a.txt": "same\n" }, "same change")
-    await g(box.forkWork, ["checkout", "-q", "-b", "patches/02-merged", base])
-    const prHead = await commit(box.forkWork, { "b.txt": "pr\n" }, "pr change")
-    await g(box.forkWork, ["push", "-q", "origin", "patches/01-same", "patches/02-merged"])
+    await g(box.forkWork, ["checkout", "-q", "-b", "patches/02-renamed", base])
+    const renamedCommit = await commit(box.forkWork, { "b.txt": "pr\n" }, "feat: opened as fix/b")
+    await g(box.forkWork, ["checkout", "-q", "-b", "patches/03-pr99", base])
+    await commit(box.forkWork, { "c.txt": "third-party\n" }, "feat: third-party pr")
+    await g(box.forkWork, ["checkout", "-q", "-b", "patches/04-half", base])
+    const halfFirst = await commit(box.forkWork, { "d1.txt": "first\n" }, "feat: first half", {
+      name: authorA.name,
+      email: authorA.email,
+      date: "2026-02-01T00:00:00Z",
+    })
+    await commit(box.forkWork, { "d2.txt": "second\n" }, "feat: second half", {
+      name: authorB.name,
+      email: authorB.email,
+      date: "2026-02-02T00:00:00Z",
+    })
+    await g(box.forkWork, [
+      "push",
+      "-q",
+      "origin",
+      "patches/01-same",
+      "patches/02-renamed",
+      "patches/03-pr99",
+      "patches/04-half",
+    ])
 
     const releaseOne = await commit(box.upstreamWork, { "a.txt": "same\n" }, "upstream took a")
     await g(box.upstreamWork, ["tag", "v1.0.0", releaseOne])
-    const mergeSha = await commit(box.upstreamWork, { "b.txt": "pr-tweaked\n" }, "merge pr (#42)")
-    await g(box.upstreamWork, ["tag", "v1.1.0", mergeSha])
+    const mergeB = await commit(box.upstreamWork, { "b.txt": "pr-tweaked\n" }, "merge fix/b (#42)")
+    const mergeC = await commit(box.upstreamWork, { "c.txt": "third-tweaked\n" }, "merge pr (#99)")
+    const mergeD1 = await commit(box.upstreamWork, { "d1.txt": "first-up\n" }, "merge d1 (#100)")
+    await g(box.upstreamWork, ["tag", "v1.1.0", mergeD1])
     await g(box.upstreamWork, ["push", "-q", "origin", "main", "v1.0.0", "v1.1.0"])
+
+    const mergedInfo: MergedInfo = {
+      commits: new Map([
+        [renamedCommit, [{ number: 42, mergeCommit: mergeB }]],
+        [halfFirst, [{ number: 100, mergeCommit: mergeD1 }]],
+      ]),
+      pulls: new Map([[99, { number: 99, mergeCommit: mergeC }]]),
+    }
 
     const apiFor = (tag: string) =>
       fakeUpstream({
         latestRelease: () => tag,
-        mergedPulls: (branch) =>
-          branch === "patches/02-merged"
-            ? [
-                {
-                  number: 42,
-                  merged_at: "2026-02-01T00:00:00Z",
-                  merge_commit_sha: mergeSha,
-                  head: {
-                    ref: "patches/02-merged",
-                    sha: prHead,
-                    repo: { full_name: "me/fork" },
-                  },
-                },
-              ]
-            : [],
+        mergedInfo: () => mergedInfo,
       })
 
-    // On v1.0.0, patches/01-same is a no-op (taken), while patches/02-merged is NOT in v1.0.0 yet.
+    // On v1.0.0, only patches/01-same is taken; the merges are not in v1.0.0 yet.
     const before = await runCompose(box, {
       follow: { _tag: "Release", glob: "v*" },
+      pullSuffix: "-pr",
       api: apiFor("v1.0.0"),
     })
     expect(before.taken).toEqual(["patches/01-same"])
-    expect(before.applied).toEqual(["patches/02-merged"])
+    expect(before.applied).toEqual(["patches/02-renamed", "patches/03-pr99", "patches/04-half"])
 
-    // On v1.1.0, both are taken.
+    // On v1.1.0, patches/02-renamed (commit match), patches/03-pr99 (pull-suffix), and the first
+    // commit of patches/04-half are all taken; only the second commit of patches/04-half applies.
     const after = await runCompose(box, {
       follow: { _tag: "Release", glob: "v*" },
+      pullSuffix: "-pr",
       api: apiFor("v1.1.0"),
     })
-    expect(after.taken).toEqual(["patches/01-same", "patches/02-merged"])
-    expect(after.applied).toEqual([])
+    expect(after.taken).toEqual(["patches/01-same", "patches/02-renamed", "patches/03-pr99"])
+    expect(after.applied).toEqual(["patches/04-half"])
+    expect(await showFile(box.origin, after.commit, "d1.txt")).toBe("first-up")
+    expect(await showFile(box.origin, after.commit, "d2.txt")).toBe("second")
+    const halfLog = await g(box.origin, [
+      "log",
+      "--format=%s|%an",
+      "-n",
+      "1",
+      `${mergeD1}..${after.commit}^1`,
+    ])
+    expect(halfLog).toBe("feat: second half|Bob")
   })
 
   test("applies a patch built on top of another using only its own part and flags a third-or-more overlap for review", async () => {
@@ -512,6 +549,12 @@ describe("update-fork", () => {
     await expect(
       Effect.runPromise(readInputs(env({ UPDATE_FORK_CANDIDATE: "bad..branch" }))),
     ).rejects.toThrow("not a plain branch name")
+    await expect(
+      Effect.runPromise(readInputs(env({ UPDATE_FORK_COMPOSE_MESSAGE: "chore: {unknown}" }))),
+    ).rejects.toThrow("unknown field")
+    await expect(
+      Effect.runPromise(readInputs(env({ UPDATE_FORK_LEAVE_OUT_MESSAGE: "one\ntwo" }))),
+    ).rejects.toThrow("one line")
 
     const box = await sandbox()
     const base = await commit(box.upstreamWork, { "a.txt": "0\n" }, "initial")
@@ -647,16 +690,58 @@ describe("update-fork", () => {
     }
   })
 
-  test("makeUpstream sends the token through makeClient, includes matching pre-releases, and fails on bad API answers", async () => {
+  test("makeUpstream sends the token through makeClient, batches GraphQL commit and PR lookups, treats missing items as not taken, and fails on errors", async () => {
     const authSeen: Array<string | null> = []
+    const gqlCalls: string[] = []
     const token = "api-token-1234567890"
+    const oidA = "a".repeat(40)
+    const oidB = "b".repeat(40)
+    const mergeA = "1".repeat(40)
+    const mergePr = "2".repeat(40)
     const api = makeUpstream({
       repository: "orig/repo",
       token,
       baseUrl: "https://example.test",
-      fetch: (async (_url: string, init?: RequestInit) => {
+      fetch: (async (url: string, init?: RequestInit) => {
         const headers = new Headers(init?.headers)
         authSeen.push(headers.get("authorization"))
+        if (url.endsWith("/graphql")) {
+          const body = JSON.parse(typeof init?.body === "string" ? init.body : "") as {
+            query: string
+          }
+          gqlCalls.push(body.query)
+          if (gqlCalls.length === 1) {
+            return new Response(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    c0: {
+                      associatedPullRequests: {
+                        nodes: [
+                          { number: 12, state: "MERGED", mergeCommit: { oid: mergeA } },
+                          { number: 13, state: "OPEN", mergeCommit: null },
+                        ],
+                      },
+                    },
+                    c1: {},
+                    c2: null,
+                  },
+                },
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                repository: {
+                  p0: { number: 99, state: "MERGED", mergeCommit: { oid: mergePr } },
+                },
+              },
+            }),
+            { status: 200 },
+          )
+        }
         return new Response(
           JSON.stringify([
             { tag_name: "v2.0.0-nightly.2", draft: true, prerelease: true, published_at: null },
@@ -666,31 +751,39 @@ describe("update-fork", () => {
               prerelease: true,
               published_at: "2026-12-01T00:00:00Z",
             },
-            {
-              tag_name: "v1.0.0",
-              draft: false,
-              prerelease: false,
-              published_at: "2026-11-01T00:00:00Z",
-            },
           ]),
           { status: 200 },
         )
-      }) as typeof fetch,
+      }) as unknown as typeof fetch,
     })
     expect(await Effect.runPromise(api.latestRelease("v*-nightly.*"))).toBe("v2.0.0-nightly.1")
-    expect(authSeen).toEqual([`Bearer ${token}`])
+
+    const extraOids = Array.from({ length: 18 }, (_, i) => i.toString(16).padStart(40, "c"))
+    const info = await Effect.runPromise(api.mergedInfo([oidA, oidB, ...extraOids], [99]))
+    expect(gqlCalls.length).toBe(2)
+    expect(info.commits.get(oidA)).toEqual([{ number: 12, mergeCommit: mergeA }])
+    expect(info.commits.get(oidB)).toEqual([])
+    expect(info.pulls.get(99)).toEqual({ number: 99, mergeCommit: mergePr })
+    expect(authSeen).toEqual([`Bearer ${token}`, `Bearer ${token}`, `Bearer ${token}`])
 
     const box = await sandbox()
+    const base = await commit(box.upstreamWork, { "a.txt": "0\n" }, "initial")
+    await g(box.upstreamWork, ["push", "-q", "origin", "main"])
+    await g(box.forkWork, ["fetch", "-q", box.upstream, "main"])
+    await g(box.forkWork, ["reset", "-q", "--hard", base])
+    await g(box.forkWork, ["checkout", "-q", "-b", "patches/01-a"])
+    await commit(box.forkWork, { "a.txt": "1\n" }, "feat: a")
+    await g(box.forkWork, ["push", "-q", "origin", "patches/01-a"])
     const badApi = makeUpstream({
       repository: "orig/repo",
       token,
       baseUrl: "https://example.test",
       fetch: (async () =>
-        new Response('{"unexpected":true}', { status: 200 })) as unknown as typeof fetch,
+        new Response('{"errors":[{"message":"boom"}]}', {
+          status: 200,
+        })) as unknown as typeof fetch,
     })
-    await expect(
-      runCompose(box, { follow: { _tag: "Release", glob: "v*" }, api: badApi }),
-    ).rejects.toThrow("unexpected data")
+    await expect(runCompose(box, { api: badApi })).rejects.toThrow("boom")
     expect(await hasRef(box.origin, "refs/heads/patched/candidate")).toBe(false)
   })
 

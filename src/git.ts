@@ -211,22 +211,15 @@ export const fetchBranch = (repo: GitRepo, name: string) =>
 /**
  * Fetches several branches in one round trip and returns each one's commit, or undefined for a
  * branch the remote does not have. A single fetch fails as a whole when one ref is missing, so only
- * then does it fall back to one fetch per branch. With `partial`, asks the remote for a blobless
- * fetch so large repositories stay small.
+ * then does it fall back to one fetch per branch.
  */
-export const fetchBranches = (
-  repo: GitRepo,
-  names: ReadonlyArray<string>,
-  options?: { readonly partial?: boolean },
-) =>
+export const fetchBranches = (repo: GitRepo, names: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     const unique = [...new Set(names)]
     const heads = new Map<string, string | undefined>()
     if (unique.length === 0) return heads
-    const filter = options?.partial === true ? ["--filter=blob:none"] : []
     const result = yield* remoteGit(repo, [
       "fetch",
-      ...filter,
       "--no-tags",
       "--quiet",
       "origin",

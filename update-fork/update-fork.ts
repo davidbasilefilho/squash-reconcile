@@ -34,6 +34,7 @@ import {
 } from "../src/git.ts"
 import { type ApiError } from "../src/github.ts"
 import { inlineCode } from "../src/markdown.ts"
+import { fillTemplate, readTemplate } from "../src/template.ts"
 import { makeUpstream, type UpstreamApi } from "./github.ts"
 
 /** An update cannot proceed safely; the run fails so a person looks at it. */
@@ -53,6 +54,9 @@ const fail = (detail: string) => Effect.fail(new UpdateForkError({ detail }))
 const usage = (detail: string) => Effect.fail(new Usage({ detail }))
 
 const fullSha = /^[0-9a-f]{40}$/
+const defaultComposeMessage = "chore: compose {follow} {commit}"
+const defaultLeaveOutMessage = "chore: leave out configured upstream paths"
+const composeMessageFields = ["follow", "commit"] as const
 const repositoryName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const safeTag = /^[A-Za-z0-9][A-Za-z0-9._+/-]{0,199}$/
 const maxPatterns = 100
@@ -82,9 +86,12 @@ export interface Inputs {
   readonly upstream?: string
   readonly follow?: Follow
   readonly patches: string
+  readonly pullSuffix: string
   readonly candidate: string
   readonly target: string
   readonly leaveOut: ReadonlyArray<string>
+  readonly composeMessage: string
+  readonly leaveOutMessage: string
   readonly allowLeftOut: boolean
   readonly commit?: string
   readonly tempRoot: string
@@ -117,9 +124,12 @@ export interface Context {
   readonly upstream?: string
   readonly follow?: Follow
   readonly patches: string
+  readonly pullSuffix?: string
   readonly candidate: string
   readonly target: string
   readonly leaveOut: ReadonlyArray<string>
+  readonly composeMessage?: string
+  readonly leaveOutMessage?: string
   readonly allowLeftOut: boolean
   readonly commit?: string
   /** Optional hook run after building the commit and before pushing; tests use it to simulate races. */
@@ -204,11 +214,33 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     if (patchGlob.match(target))
       return yield* usage(`target (${target}) cannot match patches (${patches})`)
 
+    const pullSuffix = input("UPDATE_FORK_PULL_SUFFIX", "")
+    if (pullSuffix.length > 50 || /[\s\p{Cc}]/u.test(pullSuffix))
+      return yield* usage("pull-suffix must be at most 50 characters with no spaces")
+
     const allowLeftOut = yield* readFlag(
       "allow-left-out",
       input("UPDATE_FORK_ALLOW_LEFT_OUT", "false"),
     )
     const leaveOut = yield* parseLeaveOut(env["UPDATE_FORK_LEAVE_OUT"] ?? "")
+    const composeMessage = yield* readTemplate(
+      "compose-message",
+      input("UPDATE_FORK_COMPOSE_MESSAGE", defaultComposeMessage),
+      composeMessageFields,
+    )
+    if (composeMessage.length > maxPatternLength || /\p{Cc}/u.test(composeMessage))
+      return yield* usage(
+        `compose-message must be one line of at most ${maxPatternLength} characters with no control characters`,
+      )
+    const leaveOutMessage = yield* readTemplate(
+      "leave-out-message",
+      input("UPDATE_FORK_LEAVE_OUT_MESSAGE", defaultLeaveOutMessage),
+      [],
+    )
+    if (leaveOutMessage.length > maxPatternLength || /\p{Cc}/u.test(leaveOutMessage))
+      return yield* usage(
+        `leave-out-message must be one line of at most ${maxPatternLength} characters with no control characters`,
+      )
 
     const rawFollow = input("UPDATE_FORK_FOLLOW")
     let follow: Follow | undefined
@@ -255,9 +287,12 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       repository,
       token,
       patches,
+      pullSuffix,
       candidate,
       target,
       leaveOut,
+      composeMessage,
+      leaveOutMessage,
       allowLeftOut,
       tempRoot,
       ...(upstream === undefined ? {} : { upstream }),
@@ -360,7 +395,17 @@ const addedLines = (repo: GitRepo, from: string, to: string) =>
     }),
   )
 
-const firstOwnCommit = (
+const pullNumberOf = (branch: string, suffix: string): number | undefined => {
+  if (suffix === "") return undefined
+  const at = branch.lastIndexOf(suffix)
+  if (at <= 0) return undefined
+  const tail = branch.slice(at + suffix.length)
+  if (!/^[1-9][0-9]{0,9}$/.test(tail)) return undefined
+  const number = Number.parseInt(tail, 10)
+  return Number.isSafeInteger(number) ? number : undefined
+}
+
+const ownCommitsOf = (
   repo: GitRepo,
   base: string,
   branch: string,
@@ -373,7 +418,14 @@ const firstOwnCommit = (
     `${base}..${branch}`,
     "--not",
     ...notRefs,
-  ]).pipe(Effect.map((output) => output.split("\n").find((line) => fullSha.test(line)) ?? branch))
+  ]).pipe(
+    Effect.map((output) =>
+      output
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => fullSha.test(line)),
+    ),
+  )
 
 const commitDetails = (repo: GitRepo, first: string, tip: string) =>
   Effect.gen(function* () {
@@ -412,7 +464,6 @@ export const compose = (ctx: Context) =>
     const { repo, follow, api } = ctx
     if (follow === undefined) return yield* fail("follow is required in compose mode")
     if (api === undefined) return yield* fail("Upstream GitHub client is required in compose mode")
-    const [forkOwner = "", forkRepo = ""] = ctx.repository.split("/")
 
     let followLabel: string
     let releaseVersion: string | undefined
@@ -483,18 +534,25 @@ export const compose = (ctx: Context) =>
       ...(candidateHead === undefined ? [] : [ctx.candidate]),
       ...(targetHead === undefined ? [] : [ctx.target]),
     ]
-    const fetched = yield* fetchBranches(repo, toFetch, { partial: true })
+    // Fetched after the partial upstream fetch, without a filter: Git transfers only objects the
+    // original does not have (using the fork token), so local commands never fetch fork blobs lazily.
+    const fetched = yield* fetchBranches(repo, toFetch)
 
-    const applied: Array<{ name: string; sha: string }> = []
-    const taken: Array<{ name: string; sha: string }> = []
+    const pullSuffix = ctx.pullSuffix ?? ""
+    const planned: Array<{
+      readonly name: string
+      readonly sha: string
+      readonly baseOfBranch: string
+      readonly ownCommits: ReadonlyArray<string>
+      readonly pullNumber: number | undefined
+    }> = []
+    const allCommits: string[] = []
+    const allPullNumbers: number[] = []
     const leftOut: LeftOutPatch[] = []
-    const review: string[] = []
-    let now = up
 
     for (const name of patchNames) {
       const sha = fetched.get(name)
       if (sha === undefined) continue
-
       const baseUp = yield* mergeBase(repo, sha, up)
       const baseDefault =
         defaultCommit === undefined ? undefined : yield* mergeBase(repo, sha, defaultCommit)
@@ -502,24 +560,52 @@ export const compose = (ctx: Context) =>
       if (baseUp !== undefined && baseDefault !== undefined)
         baseOfBranch = (yield* isAncestor(repo, baseUp, baseDefault)) ? baseDefault : baseUp
       else baseOfBranch = baseUp ?? baseDefault
-
       if (baseOfBranch === undefined) {
         leftOut.push({ branch: name, files: ["(no common ancestor)"] })
         continue
       }
+      const ownCommits = yield* ownCommitsOf(repo, baseOfBranch, sha, upstreamBaseRefs)
+      const pullNumber = pullNumberOf(name, pullSuffix)
+      planned.push({ name, sha, baseOfBranch, ownCommits, pullNumber })
+      allCommits.push(...ownCommits)
+      if (pullNumber !== undefined) allPullNumbers.push(pullNumber)
+    }
 
-      const merged = yield* api.mergedPulls(forkOwner, forkRepo, name)
-      let wasTaken = false
-      for (const pull of merged) {
-        const mergeCommit = pull.merge_commit_sha
-        if (mergeCommit === null || !fullSha.test(mergeCommit)) continue
-        if (!(yield* isAncestor(repo, mergeCommit, up))) continue
-        if (pull.head.sha === sha || (yield* isAncestor(repo, sha, pull.head.sha))) {
-          wasTaken = true
-          break
-        }
-      }
-      if (wasTaken) {
+    const mergedInfo =
+      allCommits.length === 0 && allPullNumbers.length === 0
+        ? { commits: new Map(), pulls: new Map() }
+        : yield* api.mergedInfo(allCommits, allPullNumbers)
+
+    const ancestorCache = new Map<string, boolean>()
+    const inUpstream = (mergeCommit: string) =>
+      Effect.gen(function* () {
+        const cached = ancestorCache.get(mergeCommit)
+        if (cached !== undefined) return cached
+        const found = yield* isAncestor(repo, mergeCommit, up)
+        ancestorCache.set(mergeCommit, found)
+        return found
+      })
+    const isCommitTaken = (oid: string) =>
+      Effect.gen(function* () {
+        for (const ref of mergedInfo.commits.get(oid) ?? [])
+          if (yield* inUpstream(ref.mergeCommit)) return true
+        return false
+      })
+    const isPullTaken = (number: number) =>
+      Effect.gen(function* () {
+        const ref = mergedInfo.pulls.get(number)
+        return ref !== undefined && (yield* inUpstream(ref.mergeCommit))
+      })
+
+    const applied: Array<{ name: string; sha: string }> = []
+    const taken: Array<{ name: string; sha: string }> = []
+    const review: string[] = []
+    let now = up
+
+    for (const patch of planned) {
+      const { name, sha, baseOfBranch, pullNumber } = patch
+
+      if (pullNumber !== undefined && (yield* isPullTaken(pullNumber))) {
         taken.push({ name, sha })
         continue
       }
@@ -533,7 +619,28 @@ export const compose = (ctx: Context) =>
           (stacked === undefined || !(yield* isAncestor(repo, below.sha, stacked)))
         )
           stacked = below.sha
-      const base = stacked ?? baseOfBranch
+      let base = stacked ?? baseOfBranch
+
+      // Advance past the leading own commits that the original already merged.
+      const ownCommits =
+        stacked === undefined
+          ? patch.ownCommits
+          : yield* ownCommitsOf(repo, base, sha, upstreamBaseRefs)
+      let firstRemaining = ownCommits.length
+      for (let index = 0; index < ownCommits.length; index++) {
+        const oid = ownCommits[index]!
+        if (!(yield* isCommitTaken(oid))) {
+          firstRemaining = index
+          break
+        }
+        base = oid
+      }
+      if (ownCommits.length > 0 && firstRemaining === ownCommits.length) {
+        taken.push({ name, sha })
+        continue
+      }
+      const remainingFirst = ownCommits[firstRemaining] ?? sha
+
       const from =
         base === baseOfBranch ? base : ((yield* mergeTreeOnly(repo, base, baseOfBranch)) ?? base)
 
@@ -553,8 +660,7 @@ export const compose = (ctx: Context) =>
       const addedPatch = yield* addedLines(repo, from, sha)
       if (addedPatch > 0 && addedAfter * 3 <= addedPatch * 2) review.push(name)
 
-      const first = yield* firstOwnCommit(repo, base, sha, upstreamBaseRefs)
-      const { subject, meta } = yield* commitDetails(repo, first, sha)
+      const { subject, meta } = yield* commitDetails(repo, remainingFirst, sha)
       now = yield* commitTreeWith(repo, mergedTree.tree, [now], `${subject}\n\nFrom ${name}`, meta)
       applied.push({ name, sha })
     }
@@ -567,7 +673,7 @@ export const compose = (ctx: Context) =>
           repo,
           prunedTree,
           [now],
-          "chore: leave out configured upstream paths",
+          ctx.leaveOutMessage ?? defaultLeaveOutMessage,
           { authorDate: nowDate, committerDate: nowDate },
         )
       }
@@ -639,12 +745,19 @@ export const compose = (ctx: Context) =>
         `Taken: ${takenNames.join(" ") || "none"}`,
         `Review: ${review.join(" ") || "none"}`,
       ].join("\n")
+      const title = fillTemplate(ctx.composeMessage ?? defaultComposeMessage, {
+        follow: followLabel,
+        commit: up.slice(0, 12),
+      })
       resultCommit = yield* commitTreeWith(
         repo,
         finalTree,
         [now, last],
-        `chore: compose ${followLabel} ${up.slice(0, 12)}\n\n${trailers}`,
-        { authorDate: nowDate, committerDate: nowDate },
+        `${title}\n\n${trailers}`,
+        {
+          authorDate: nowDate,
+          committerDate: nowDate,
+        },
       )
       pushedCandidate = true
       shouldPush = true
@@ -861,9 +974,12 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
           ? {}
           : { api: makeUpstream({ repository: inputs.upstream, token: inputs.token }) }),
         patches: inputs.patches,
+        pullSuffix: inputs.pullSuffix,
         candidate: inputs.candidate,
         target: inputs.target,
         leaveOut: inputs.leaveOut,
+        composeMessage: inputs.composeMessage,
+        leaveOutMessage: inputs.leaveOutMessage,
         allowLeftOut: inputs.allowLeftOut,
         ...(inputs.commit === undefined ? {} : { commit: inputs.commit }),
       },

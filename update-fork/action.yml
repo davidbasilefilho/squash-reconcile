@@ -26,6 +26,11 @@ inputs:
   patches:
     description: Pattern of the fork's patch branches, applied in name order.
     default: patches/**
+  pull-suffix:
+    description: >-
+      Optional suffix before a pull request number at the end of a patch branch name, such as `-pr`
+      for `patches/09-pr65484`. Empty turns this off.
+    default: ""
   candidate:
     description: Branch where `compose` pushes the version to test.
     default: patched/candidate
@@ -37,6 +42,14 @@ inputs:
       Paths of the original not to carry, one `Bun.Glob` pattern per line, such as `.github/**`. A
       leading `!` keeps matching paths.
     default: ""
+  compose-message:
+    description: >-
+      Title of the commit that composes a version. `{follow}` is the followed branch or release tag,
+      and `{commit}` its short commit id. Trailers are always added below.
+    default: "chore: compose {follow} {commit}"
+  leave-out-message:
+    description: Title of the commit that removes the paths listed in `leave-out`.
+    default: "chore: leave out configured upstream paths"
   allow-left-out:
     description: >-
       When `true`, `compose` pushes the candidate even if a patch conflicts and leaves it out. When
@@ -89,9 +102,12 @@ runs:
         UPDATE_FORK_UPSTREAM: ${{ inputs.upstream }}
         UPDATE_FORK_FOLLOW: ${{ inputs.follow }}
         UPDATE_FORK_PATCHES: ${{ inputs.patches }}
+        UPDATE_FORK_PULL_SUFFIX: ${{ inputs.pull-suffix }}
         UPDATE_FORK_CANDIDATE: ${{ inputs.candidate }}
         UPDATE_FORK_TARGET: ${{ inputs.target }}
         UPDATE_FORK_LEAVE_OUT: ${{ inputs.leave-out }}
+        UPDATE_FORK_COMPOSE_MESSAGE: ${{ inputs.compose-message }}
+        UPDATE_FORK_LEAVE_OUT_MESSAGE: ${{ inputs.leave-out-message }}
         UPDATE_FORK_ALLOW_LEFT_OUT: ${{ inputs.allow-left-out }}
         UPDATE_FORK_COMMIT: ${{ inputs.commit }}
       run: bun --no-env-file update-fork/main.ts

@@ -97,13 +97,13 @@ Keep two GitHub rules in mind:
 - **The original's workflows run in your fork unless left out.** If you do not list `.github/**` (or at least `.github/workflows/**`) in `leave-out`, workflows copied from the original stay on your patched branches and can run on your fork's Actions tab.
 - **A push made with the workflow's own token starts no other workflow.** If another workflow in your fork should run when `target` moves (for example, to build an installer or publish an image), put that step in the same workflow after `publish`, or pass a GitHub App token.
 
-The token is sent when fetching from the fork, pushing to it, and reading metadata from the original repository through GitHub's REST API (`api.github.com`, where unauthenticated requests share a 60 requests/hour limit per IP). The Git fetch of the original repository runs without a token, using a blobless partial clone and no tags other than the one being followed.
+The token is sent when fetching from the fork, pushing to it, and reading metadata from the original repository through GitHub's REST and GraphQL APIs (`api.github.com`, where unauthenticated requests share a 60 requests/hour limit per IP). The Git fetch of the original repository runs first, without a token, as a blobless partial clone with no tags other than the one being followed; the fork's branches are then fetched without a filter using the token, so only objects the original does not have are downloaded and missing blobs are asked of the original only.
 
 ## How patches are composed
 
 1. Branches of the fork matching `patches` (default `patches/**`) are applied in name order.
 2. Each patch becomes one commit carrying the title, author and date of the first own commit of its branch. A patch built on top of another patch adds only its own part.
-3. A patch leaves by itself (and is listed under `taken`) when applying it changes nothing, or when the original merged a pull request from that branch and the followed version already holds the merge commit.
+3. A patch leaves by itself (and is listed under `taken`) when applying it changes nothing, when all of its own commits belong to pull requests merged into the followed version (matched by commit through GitHub's GraphQL API, regardless of the branch name), or when its name ends in `pull-suffix` followed by the number of a pull request merged into the followed version. If only the first commits of a patch were merged, only the remaining ones are applied.
 4. A patch whose added lines are already in the followed version for a third or more is still applied, and listed under `review` so you can check whether the original solved the same problem another way.
 5. A patch that conflicts is left out and named with its files. When `allow-left-out` is `false` (the default), nothing is pushed and the job fails so a patch is never dropped silently. When `allow-left-out` is `true`, the candidate is pushed without that patch.
 6. Paths matching `leave-out` are removed after all patches are applied, using [Bun.Glob](https://bun.com/docs/runtime/glob) syntax (a leading `!` keeps matching files again).
@@ -114,18 +114,21 @@ Each run writes a plain-English summary to the job's summary page showing the fo
 
 ## Inputs
 
-| Input            | Default             | What it is                                                                                                                   |
-| ---------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `token`          | workflow's token    | A token with Contents write (and Workflows write if composed files change `.github/workflows/**`)                            |
-| `mode`           | none                | `compose` to build the candidate branch, or `publish` to move the target branch to a tested commit. Required                 |
-| `upstream`       | none                | The original repository on github.com as `owner/name`. Required in `compose` mode                                            |
-| `follow`         | none                | Branch name in the original, or `release:<glob>` for the newest published matching release tag. Required in `compose` mode   |
-| `patches`        | `patches/**`        | Pattern of the fork's patch branches, in [Bun.Glob](https://bun.com/docs/runtime/glob) syntax, applied in name order         |
-| `candidate`      | `patched/candidate` | Branch where `compose` pushes the version to test                                                                            |
-| `target`         | `patched/main`      | Branch that `publish` moves forward to the tested candidate commit                                                           |
-| `leave-out`      | none                | Paths of the original not to carry, one [Bun.Glob](https://bun.com/docs/runtime/glob) pattern per line, such as `.github/**` |
-| `allow-left-out` | `false`             | Push the candidate even when a patch conflicts, leaving it out, instead of failing with nothing pushed                       |
-| `commit`         | none                | The exact 40-character candidate commit that passed tests. Required in `publish` mode                                        |
+| Input               | Default                                      | What it is                                                                                                                                                                                                       |
+| ------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `token`             | workflow's token                             | A token with Contents write (and Workflows write if composed files change `.github/workflows/**`)                                                                                                                |
+| `mode`              | none                                         | `compose` to build the candidate branch, or `publish` to move the target branch to a tested commit. Required                                                                                                     |
+| `upstream`          | none                                         | The original repository on github.com as `owner/name`. Required in `compose` mode                                                                                                                                |
+| `follow`            | none                                         | Branch name in the original, or `release:<glob>` for the newest published matching release tag. Required in `compose` mode                                                                                       |
+| `patches`           | `patches/**`                                 | Pattern of the fork's patch branches, in [Bun.Glob](https://bun.com/docs/runtime/glob) syntax, applied in name order                                                                                             |
+| `pull-suffix`       | none                                         | Optional suffix before a pull request number at the end of a patch branch name (for example `-pr` for `patches/09-pr65484`), so patches that carry someone else's pull request leave once the original merges it |
+| `candidate`         | `patched/candidate`                          | Branch where `compose` pushes the version to test                                                                                                                                                                |
+| `target`            | `patched/main`                               | Branch that `publish` moves forward to the tested candidate commit                                                                                                                                               |
+| `leave-out`         | none                                         | Paths of the original not to carry, one [Bun.Glob](https://bun.com/docs/runtime/glob) pattern per line, such as `.github/**`                                                                                     |
+| `compose-message`   | `chore: compose {follow} {commit}`           | Title of the commit that composes a version (`{follow}` and short `{commit}`); trailers are always added below                                                                                                   |
+| `leave-out-message` | `chore: leave out configured upstream paths` | Title of the commit that removes the paths listed in `leave-out`                                                                                                                                                 |
+| `allow-left-out`    | `false`                                      | Push the candidate even when a patch conflicts, leaving it out, instead of failing with nothing pushed                                                                                                           |
+| `commit`            | none                                         | The exact 40-character candidate commit that passed tests. Required in `publish` mode                                                                                                                            |
 
 The action refuses to run when `candidate` or `target` matches `patches`, when either equals the branch being followed, when `candidate` and `target` are the same, or when any branch or tag name is not safe to pass to Git.
 
