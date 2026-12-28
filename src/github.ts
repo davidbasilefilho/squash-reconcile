@@ -59,12 +59,17 @@ export interface GitHubApi {
 export interface GitHubOptions {
   readonly repository: string
   readonly token: string
-  readonly baseUrl?: string
-  readonly fetch?: typeof fetch
+  readonly baseUrl?: string | undefined
+  readonly fetch?: typeof fetch | undefined
 }
 
 const pageSize = 100
 const maxPages = 10
+
+const GraphQlResponse = open({
+  data: Schema.optionalKey(Schema.Unknown),
+  errors: Schema.optionalKey(Schema.Array(open({ message: Schema.String }))),
+})
 
 /** What is sent with a request. */
 interface Body {
@@ -73,18 +78,19 @@ interface Body {
 }
 
 /**
- * Sends requests about one repository to the REST API of GitHub and decodes the answers. The token
- * goes only in the Authorization header.
+ * Sends requests about one repository to the REST and GraphQL APIs of GitHub and decodes the
+ * answers. The token goes only in the Authorization header.
  */
 export const makeClient = (options: GitHubOptions) => {
-  const base = `${options.baseUrl ?? "https://api.github.com"}/repos/${options.repository}`
+  const root = options.baseUrl ?? "https://api.github.com"
+  const base = `${root}/repos/${options.repository}`
   const uploads = `${options.baseUrl ?? "https://uploads.github.com"}/repos/${options.repository}`
   const send = options.fetch ?? fetch
 
-  const request = (method: string, root: string, path: string, body?: Body, timeout = 20000) =>
+  const request = (method: string, origin: string, path: string, body?: Body, timeout = 20000) =>
     Effect.tryPromise({
       try: async () => {
-        const response = await send(`${root}${path}`, {
+        const response = await send(`${origin}${path}`, {
           method,
           headers: {
             Authorization: `Bearer ${options.token}`,
@@ -114,14 +120,15 @@ export const makeClient = (options: GitHubOptions) => {
     return text.slice(0, 300)
   }
 
-  const decode = <S extends Schema.Top>(schema: S, path: string, text: string) =>
-    Schema.decodeUnknownEffect(Schema.fromJsonString(schema), { onExcessProperty: "error" })(
-      text,
-    ).pipe(
+  const decodeValue = <S extends Schema.Top>(schema: S, path: string, value: unknown) =>
+    Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
       Effect.mapError(
         () => new ApiError({ detail: `GitHub answered ${path} with unexpected data` }),
       ),
     ) as Effect.Effect<S["Type"], ApiError, never>
+
+  const decode = <S extends Schema.Top>(schema: S, path: string, text: string) =>
+    decodeValue(Schema.fromJsonString(schema), path, text)
 
   const accepted = (method: string, path: string, answer: { status: number; text: string }) =>
     answer.status >= 200 && answer.status < 300
@@ -146,6 +153,37 @@ export const makeClient = (options: GitHubOptions) => {
 
   const write = <S extends Schema.Top>(schema: S, method: string, path: string, body: unknown) =>
     expect2xx(method, path, body).pipe(Effect.flatMap((text) => decode(schema, path, text)))
+
+  const graphql = <S extends Schema.Top>(
+    schema: S,
+    queryText: string,
+    variables?: Readonly<Record<string, unknown>>,
+  ) =>
+    request("POST", root, "/graphql", {
+      type: "application/json",
+      data: JSON.stringify(
+        variables === undefined ? { query: queryText } : { query: queryText, variables },
+      ),
+    }).pipe(
+      Effect.flatMap((answer) => accepted("POST", "/graphql", answer)),
+      Effect.flatMap((text) => decode(GraphQlResponse, "/graphql", text)),
+      Effect.flatMap((response) => {
+        if (response.errors !== undefined && response.errors.length > 0)
+          return Effect.fail(
+            new ApiError({
+              detail: `POST /graphql failed: ${response.errors
+                .map(({ message: detail }) => detail)
+                .join("; ")
+                .slice(0, 300)}`,
+            }),
+          )
+        if (response.data === undefined)
+          return Effect.fail(
+            new ApiError({ detail: "GitHub answered /graphql with unexpected data" }),
+          )
+        return decodeValue(schema, "/graphql", response.data)
+      }),
+    )
 
   // A release file can be large, so an upload has more time than other requests.
   const upload = <S extends Schema.Top>(schema: S, path: string, file: Blob) =>
@@ -179,6 +217,8 @@ export const makeClient = (options: GitHubOptions) => {
     paged,
     /** Sends a change and reads the answer. */
     write,
+    /** Sends a GraphQL query or mutation and decodes its `data`. */
+    graphql,
     /** Sends a file to the host GitHub has for uploads, and reads the answer. */
     upload,
   }

@@ -41,6 +41,12 @@ const fakeGitHub = () => {
     notesFrom: undefined as string | undefined,
     /** The requests that change something. */
     changes: [] as string[],
+    /** The commit count GitHub returns for GraphQL history queries. */
+    commitCount: 42,
+    /** Whether GraphQL was asked for the commit count. */
+    askedCount: false,
+    /** Whether GitHub was asked for the commit time. */
+    askedTime: false,
     /** Answers a request with a failure while it returns true. */
     broken: (_change: string) => false as boolean,
     /** Called before each request is answered; may change the world. */
@@ -63,8 +69,10 @@ const fakeGitHub = () => {
         )
       if (path.startsWith("/git/tags/"))
         return json({ object: { type: "commit", sha: state.tagObjects.get(path.slice(10)) } })
-      if (path === `/git/commits/${commit}`)
+      if (path === `/git/commits/${commit}`) {
+        state.askedTime = true
         return json({ committer: { date: "2026-12-26T19:34:34Z" } })
+      }
       if (path.startsWith("/contents/") && searchParams.get("ref") === commit) {
         const text = state.files[path.slice("/contents/".length)]
         const content = Buffer.from(text ?? "").toString("base64")
@@ -79,6 +87,13 @@ const fakeGitHub = () => {
       return absent()
     }
 
+    if (request.method === "POST" && hostname === "api.github.com" && pathname === "/graphql") {
+      state.askedCount = true
+      if (state.broken("POST /graphql")) return json({ message: "Something went wrong" }, 502)
+      return json({
+        data: { repository: { object: { history: { totalCount: state.commitCount } } } },
+      })
+    }
     if (state.broken(change)) return json({ message: "Something went wrong" }, 502)
     state.changes.push(change)
     if (path.endsWith("/assets") && hostname === "uploads.github.com") {
@@ -136,6 +151,8 @@ const run = async (
       RELEASE_VERSION_FILE: "package.json",
       RELEASE_PRERELEASE: "false",
       RELEASE_TAG_PREFIX: "v",
+      RELEASE_TITLE: "{name} {version}",
+      RELEASE_PRERELEASE_FORMAT: "dev.{date}.{time}.g{sha}",
       GITHUB_REPOSITORY: "o/widget",
       GITHUB_SHA: commit,
       GITHUB_WORKSPACE: workspace,
@@ -191,6 +208,8 @@ describe("a release", () => {
     const result = await run(github, { RELEASE_PRERELEASE: "true", RELEASE_NAME: "Widget App" })
 
     expect(result.output).toContain("tag=v0.3.0-dev.2026-12-26.19-34-34.gaaaaaaa\n")
+    expect(github.state.askedTime).toBe(true)
+    expect(github.state.askedCount).toBe(false)
     expect(github.state.releases).toMatchObject([
       {
         name: "Widget App 0.3.0-dev.2026-12-26.19-34-34.gaaaaaaa",
@@ -198,6 +217,33 @@ describe("a release", () => {
         make_latest: "false",
       },
     ])
+  })
+
+  test("formats the title with name, version and tag without expanding inserted values", async () => {
+    const github = fakeGitHub()
+
+    const result = await run(github, {
+      RELEASE_NAME: "{tag}",
+      RELEASE_TITLE: "{name} {version} ({tag})",
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(github.state.releases[0]?.name).toBe("{tag} 0.3.0 (v0.3.0)")
+  })
+
+  test("reads the commit count only when prerelease-format uses number", async () => {
+    const github = fakeGitHub()
+
+    const result = await run(github, {
+      RELEASE_PRERELEASE: "true",
+      RELEASE_PRERELEASE_FORMAT: "dev.{number}",
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(github.state.askedCount).toBe(true)
+    expect(github.state.askedTime).toBe(false)
+    expect(result.output).toContain("tag=v0.3.0-dev.42\n")
+    expect(github.state.releases[0]?.name).toBe("widget 0.3.0-dev.42")
   })
 
   test("a version with a pre-release part is kept as given, with the prefix and the notes of the inputs", async () => {
@@ -381,6 +427,27 @@ describe("a refusal publishes nothing", () => {
     ["an unclear flag", { RELEASE_PRERELEASE: "yes" }, "prerelease must be true or false"],
     ["a prefix that is an option", { RELEASE_TAG_PREFIX: "--delete" }, "tag-prefix may have"],
     ["a name of two lines", { RELEASE_NAME: "a\n::error::b" }, "name must be one line"],
+    [
+      "a title with an unknown field",
+      { RELEASE_TITLE: "{name} {commit}" },
+      "Allowed fields: {name}, {version}, {tag}",
+    ],
+    ["a title of two lines", { RELEASE_TITLE: "{name}\n{version}" }, "title must be one line"],
+    [
+      "a prerelease format with an unknown field",
+      { RELEASE_PRERELEASE_FORMAT: "dev.{commit}" },
+      "Allowed fields: {date}, {time}, {sha}, {number}",
+    ],
+    [
+      "a prerelease format with neither sha nor number",
+      { RELEASE_PRERELEASE_FORMAT: "dev.{date}.{time}" },
+      "must include {sha} or {number}",
+    ],
+    [
+      "a prerelease format with invalid version characters",
+      { RELEASE_PRERELEASE_FORMAT: "dev {number}" },
+      "must make a valid pre-release version",
+    ],
     ["notes that are too long", { RELEASE_NOTES: "x".repeat(125001) }, "notes is longer"],
     ["no token", { RELEASE_TOKEN: "" }, "The token input is empty"],
     ["a pattern without files", { RELEASE_FILES: "dist/*\nnone/*.zip" }, '"none/*.zip"'],

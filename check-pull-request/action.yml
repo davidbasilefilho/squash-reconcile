@@ -28,6 +28,14 @@ inputs:
     description: >-
       The scopes a title may name, separated by spaces, commas or lines. Empty accepts any.
     default: ""
+  title-pattern:
+    description: >-
+      A regular expression the whole title has to match, in place of Conventional Commits. Cannot
+      be combined with `types`, `emojis` or `scopes`.
+    default: ""
+  title-help:
+    description: The sentence shown when a title does not match `title-pattern`.
+    default: ""
   release-branch:
     description: The branch that receives releases.
     default: main
@@ -35,6 +43,11 @@ inputs:
     description: >-
       The one branch that may open a pull request into the release branch. It has to be protected.
       Empty accepts any branch.
+    default: ""
+  branches:
+    description: >-
+      Which branches of the repository may enter which base, one line per base: the base, a colon,
+      and branch patterns (Bun.Glob) separated by spaces or commas. Unlisted bases are refused.
     default: ""
   allow-forks:
     description: Whether a pull request may come from a fork. Into the release branch it never may while `source-branch` is set.
@@ -44,6 +57,11 @@ inputs:
       The file whose version has to be higher than on the release branch: a JSON file with a
       `version`, such as `package.json`, or a `Cargo.toml`. Empty checks no version.
     default: ""
+  version-pattern:
+    description: >-
+      The form the version has to match, three parts of a number or `*`, for example `0.*.*`.
+      Applies where `version-file` is checked.
+    default: "*.*.*"
   version-ignore:
     description: >-
       The files that can change without a new version, one glob per line. A pull request from the
@@ -75,9 +93,13 @@ runs:
         CHECK_TYPES: ${{ inputs.types }}
         CHECK_EMOJIS: ${{ inputs.emojis }}
         CHECK_SCOPES: ${{ inputs.scopes }}
+        CHECK_TITLE_PATTERN: ${{ inputs.title-pattern }}
+        CHECK_TITLE_HELP: ${{ inputs.title-help }}
         CHECK_RELEASE_BRANCH: ${{ inputs.release-branch }}
         CHECK_SOURCE_BRANCH: ${{ inputs.source-branch }}
+        CHECK_BRANCHES: ${{ inputs.branches }}
         CHECK_ALLOW_FORKS: ${{ inputs.allow-forks }}
         CHECK_VERSION_FILE: ${{ inputs.version-file }}
+        CHECK_VERSION_PATTERN: ${{ inputs.version-pattern }}
         CHECK_VERSION_IGNORE: ${{ inputs.version-ignore }}
       run: bun --no-env-file check-pull-request/main.ts
