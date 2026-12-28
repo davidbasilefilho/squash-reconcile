@@ -9,8 +9,9 @@ inputs:
   token:
     description: >-
       An installation token of a GitHub App that may bypass the integration branch's ruleset, with
-      Contents, Pull requests and Workflows write. The workflow's own GITHUB_TOKEN does not work: a
-      push made with it starts no workflow and cannot bypass a ruleset.
+      Contents, Pull requests and Workflows write. The workflow's own GITHUB_TOKEN does not work for
+      reconcile or push, because its pushes start no workflow and cannot bypass a ruleset; pass
+      GITHUB_TOKEN (with Contents read) only when `phase` is `build`.
     required: true
   release-branch:
     description: The branch that receives release pull requests from the integration branch, by squash.
@@ -21,15 +22,46 @@ inputs:
   stabilization-branch:
     description: >-
       The branch where a version is closed while the integration branch moves on to the next one, for
-      example `next`. Releases then come from it, and what it gains is merged into the integration
-      branch, whose own lines stay where both changed the same ones. Empty means there is none, and
-      then no merge ever changes a file of the integration branch.
+      example `next`. Releases then come from it, what it gains is merged into the integration
+      branch, whose own lines stay where both changed the same ones, and open pull requests into it
+      are reconciled too. Empty means there is none, and then no merge ever changes a file of the
+      integration branch.
     default: ""
   skip-branches:
     description: >-
       Pull request branches never to update, one glob per line (for example `state/**`). Pull
       requests from forks and the long-lived branches are always skipped.
     default: ""
+  rebuild-generated:
+    description: >-
+      When `true`, open pull requests whose only conflicts are in files marked `linguist-generated`
+      on their base branch are listed in the `rebuilds` output instead of getting a conflict
+      comment, so a separate build job without secrets can rebuild those files and a push job can
+      verify and push them.
+    default: "false"
+  phase:
+    description: >-
+      Which job of the workflow is running: `reconcile` (the default), `build` (rebuilds one pull
+      request's generated files as an unprivileged user without secrets) or `push` (verifies the
+      built files and pushes the merge commits).
+    default: reconcile
+  build-command:
+    description: >-
+      The Bash command that builds the generated files when `phase` is `build`. Ignored in the other
+      phases.
+    default: ""
+  rebuilds:
+    description: >-
+      One JSON entry from `outputs.rebuilds` when `phase` is `build`, or the whole JSON array from
+      `outputs.rebuilds` when `phase` is `push`. Ignored when `phase` is `reconcile`.
+    default: ""
+
+outputs:
+  rebuilds:
+    description: >-
+      JSON array of open pull requests whose only conflicts are in files marked `linguist-generated`
+      on their base branch. Always `[]` unless `rebuild-generated` is `true`.
+    value: ${{ steps.reconcile.outputs.rebuilds }}
 
 runs:
   using: composite
@@ -48,7 +80,15 @@ runs:
       shell: bash
       working-directory: ${{ github.action_path }}/..
       run: bun install --frozen-lockfile --production --ignore-scripts
+    # Downloads every artifact the build jobs uploaded (0 artifacts when all builds failed is fine).
+    - name: Download the built files
+      if: inputs.phase == 'push'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: squash-reconcile-pr-*
+        path: ${{ runner.temp }}/squash-reconcile-built
     - name: Reconcile
+      id: reconcile
       shell: bash
       working-directory: ${{ github.action_path }}/..
       env:
@@ -57,4 +97,16 @@ runs:
         RECONCILE_INTEGRATION_BRANCH: ${{ inputs.integration-branch }}
         RECONCILE_STABILIZATION_BRANCH: ${{ inputs.stabilization-branch }}
         RECONCILE_SKIP_BRANCHES: ${{ inputs.skip-branches }}
+        RECONCILE_REBUILD_GENERATED: ${{ inputs.rebuild-generated }}
+        RECONCILE_PHASE: ${{ inputs.phase }}
+        RECONCILE_BUILD_COMMAND: ${{ inputs.build-command }}
+        RECONCILE_REBUILDS: ${{ inputs.rebuilds }}
       run: bun --no-env-file squash-reconcile/main.ts
+    - name: Upload the built files
+      if: inputs.phase == 'build'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.reconcile.outputs.artifact }}
+        path: ${{ runner.temp }}/squash-reconcile-built
+        retention-days: 1
+        if-no-files-found: error

@@ -25,6 +25,7 @@ It first repeats the step above if `main` is not in `dev` yet, so a run that fai
 - **It merges cleanly.** The branch is left alone. Updating it would only start its checks again.
 - **It merges cleanly, but holds commits that were already squashed.** `dev` is merged into the branch, so the pull request shows only its own changes.
 - **It conflicts only because of commits that were already squashed.** The branch's files stay and the conflict is gone. This is the usual case of a pull request built on top of another one. The action accepts it only when everything `dev` gained is either the exact squash of a pull request the branch already holds, or a merge that changed nothing.
+- **It conflicts only in files marked `linguist-generated`.** By default, that counts as a real conflict and gets a comment. When you turn on [`rebuild-generated`](#rebuilding-generated-files-on-pull-requests), the action leaves those pull requests for a separate build job without secrets, checks that only files marked `linguist-generated` on the base branch changed as plain regular files, and pushes the result. One conflict in any other file leaves the branch alone, with the comment as today.
 - **It has a real conflict.** The branch is left alone, and the pull request gets one comment with the files, grouped by folder, and the commands to fix it. A new run does not repeat it. If you push to the branch and it conflicts again, you get a new comment.
 
 Pull requests from forks, into other branches, or from a branch that matches `skip-branches` are left alone. So are branches whose names have unusual characters: only letters, digits, `.`, `_`, `-` and `/` are accepted.
@@ -48,24 +49,37 @@ After a release, `main` goes back into `next`, the branch the release came from,
 
 If `dev` has the script `.github/squash-reconcile/after-merge.sh`, the action then runs it on the result, in a folder of its own. What it changes becomes part of the merge, except inside a submodule, and if it fails nothing is pushed.
 
+Open pull requests into `next` get the same care as those into `dev`, with the same limits: same repository only, `skip-branches`, plain branch names, and `next` must be protected.
+
 ## What keeps it safe
 
 - **It never forces a push over someone's work.** Every push only adds commits, and GitHub accepts it only while the branch is still the commit the merge was made on (`--force-with-lease` with that exact commit). A commit pushed or removed meanwhile is neither lost nor brought back.
 - **It runs only its own code**, and the `after-merge.sh` of your repository if there is one. The program and its dependencies come from the commit your workflow names, and install without scripts. It works in its own folder, so a `bunfig.toml`, `.env` or `node_modules` of your repository cannot change it.
-- **It never opens your files.** Merges are computed from Git's own data (`git merge-tree` and `git commit-tree`) in an empty clone, which is deleted afterwards. Only for `after-merge.sh` are they written to a folder, a separate repository that does not know the clone.
+- **Pull request code never runs where the App's key or runner tokens are.** When you turn on `rebuild-generated`, the build runs in a separate job with no environment, no secrets and only a read-only workflow token, and `build-command` executes as a fresh unprivileged system user under `systemd-run` (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectProc=invisible`, `KillMode=control-group`) with a stripped environment and no write access to the runner's home, action folder, temp folder or clone. So pull request code cannot use `sudo`, read the runner's memory, steal `ACTIONS_RUNTIME_TOKEN`, poison the Actions cache of `dev` or `main`, or replace another pull request's artifact. The push runs in another job with the App's token, executes nothing from the pull request or the artifact, reads `linguist-generated` from the protected base branch only, verifies that every changed or deleted path is a plain regular file marked `linguist-generated` there, and pushes only to that pull request's branch.
+- **It never opens your files.** Merges are computed from Git's own data (`git merge-tree` and `git commit-tree`) in an empty clone, which is deleted afterwards. Only for `after-merge.sh` and `phase: build` are they written to a folder, a separate repository that does not know the clone.
 - **The token goes only where it is needed.** Only `git fetch` and `git push` receive it, for `github.com` alone, and it is hidden in the log. Hooks and the machine's own Git settings are off.
-- **It checks what it reads.** Answers from GitHub, branch names and inputs are validated before they are used.
-- **It refuses unprotected branches.** If GitHub says the branch that was pushed is not protected, the run stops.
+- **It checks what it reads.** Answers from GitHub, branch names, manifests and inputs are validated before they are used.
+- **It refuses unprotected branches.** If GitHub says the branch that was pushed, or the stabilization branch, is not protected, the run stops.
 
 ## Inputs
 
-| Input                  | Default | What it is                                                                          |
-| ---------------------- | ------- | ----------------------------------------------------------------------------------- |
-| `token`                | none    | The App's token, from the step before. Required                                     |
-| `release-branch`       | `main`  | The branch your releases go into                                                    |
-| `integration-branch`   | `dev`   | The branch your other pull requests go into                                         |
-| `stabilization-branch` | none    | The branch where a version is closed before its release, such as `next`             |
-| `skip-branches`        | none    | Branches of open pull requests that are never touched, one name or pattern per line |
+| Input                  | Default     | What it is                                                                                     |
+| ---------------------- | ----------- | ---------------------------------------------------------------------------------------------- |
+| `token`                | none        | The App's token (`reconcile` and `push`), or the read-only `github.token` (`build`). Required  |
+| `release-branch`       | `main`      | The branch your releases go into                                                               |
+| `integration-branch`   | `dev`       | The branch your other pull requests go into                                                    |
+| `stabilization-branch` | none        | The branch where a version is closed before its release, such as `next`                        |
+| `skip-branches`        | none        | Branches of open pull requests that are never touched, one name or pattern per line            |
+| `rebuild-generated`    | `false`     | Whether to queue pull requests whose only conflicts are `linguist-generated` files for `build` |
+| `phase`                | `reconcile` | Which job is running: `reconcile`, `build` (without secrets) or `push` (verifies and pushes)   |
+| `build-command`        | none        | Bash command that builds the generated files when `phase` is `build`                           |
+| `rebuilds`             | none        | One entry from `outputs.rebuilds` (`phase: build`), or the whole array (`phase: push`)         |
+
+## Outputs
+
+| Output     | What it is                                                                                             |
+| ---------- | ------------------------------------------------------------------------------------------------------ |
+| `rebuilds` | JSON array of open pull requests queued for `build`, or `[]` when there are none or the feature is off |
 
 **With other branch names**, set the two inputs, and use the same names in the workflow's `on.push.branches`, in the environment and in the rulesets.
 
@@ -101,6 +115,111 @@ Mark built files as `linguist-generated` in `.gitattributes`, so the comment lea
 
 The script does not receive the token. But it runs your repository's code, and that of the packages the code installs, on the machine that holds it. So everyone who can merge into `next` or `dev` has to be someone you trust with the key.
 
+## Rebuilding generated files on pull requests
+
+Repositories that commit built files (such as `dist/**` or `*.generated.json`) often see every open pull request conflict as soon as one merges, even when the human-written files do not touch each other.
+
+This is off by default: nothing changes unless you set `rebuild-generated: true` and add the two follow-up jobs below.
+
+Because building runs code from the pull request's branch, it must never run in the job that holds the GitHub App's key. Split the work across three jobs:
+
+1. **`reconcile`** (with `environment: reconcile`) reconciles the branches as usual, queues pull requests whose only conflicts are in files marked `linguist-generated` in their base branch's `.gitattributes`, and writes them to `outputs.rebuilds`. When there are none, the other two jobs are skipped.
+2. **`build`** (no environment, no secrets, `contents: read` only, on a GitHub-hosted Linux runner) runs one isolated job per queued pull request (`fail-fast: false`), merges the base branch into it, runs `build-command` as an unprivileged system user under `systemd-run`, checks that only `linguist-generated` regular files changed, and uploads the plain `manifest.json` and content-addressed blobs as an artifact. If one pull request's build fails, it uploads nothing and the others still finish.
+3. **`push`** (with `environment: reconcile`) downloads the artifacts, re-verifies every pull request against GitHub and Git, reads `linguist-generated` from the protected base branch only, verifies every blob is a plain regular file with its declared SHA-256 hash and that only `linguist-generated` regular files changed in the final tree, and pushes the merge commit to each pull request's own branch while its head has not moved. When a pull request's build failed or its artifact is refused, `push` leaves the branch alone and posts the conflict comment once per branch head with one line saying the automatic build failed and linking to the run (never quoting the build log).
+
+Because the workflow starts only on pushes to the long-lived branches (`on.push.branches`), pushing to a pull request's branch starts no new round of runs as long as nobody adds pull request branches to `on.push`.
+
+```yaml
+jobs:
+  reconcile:
+    if: github.ref_protected
+    environment: reconcile
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      rebuilds: ${{ steps.reconcile.outputs.rebuilds }}
+    steps:
+      - name: Mint the GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Reconcile
+        id: reconcile
+        uses: davidbasilefilho/worker-app/squash-reconcile@<full commit SHA> # v0.4.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          stabilization-branch: next
+          rebuild-generated: "true"
+
+  build:
+    needs: reconcile
+    if: needs.reconcile.outputs.rebuilds != '' && needs.reconcile.outputs.rebuilds != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pull: ${{ fromJSON(needs.reconcile.outputs.rebuilds) }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Install the tools your build needs here (for example jdx/mise-action or setup-node).
+      - name: Build the generated files
+        uses: davidbasilefilho/worker-app/squash-reconcile@<full commit SHA> # v0.4.0
+        with:
+          token: ${{ github.token }}
+          phase: build
+          rebuilds: ${{ toJSON(matrix.pull) }}
+          build-command: |
+            bun install --frozen-lockfile --ignore-scripts
+            bun run build
+
+  push:
+    needs: [reconcile, build]
+    if: >-
+      !cancelled() &&
+      needs.reconcile.result == 'success' &&
+      needs.reconcile.outputs.rebuilds != '' &&
+      needs.reconcile.outputs.rebuilds != '[]' &&
+      (needs.build.result == 'success' || needs.build.result == 'failure')
+    environment: reconcile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Mint the GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Push the built files
+        uses: davidbasilefilho/worker-app/squash-reconcile@<full commit SHA> # v0.4.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          stabilization-branch: next
+          phase: push
+          rebuilds: ${{ needs.reconcile.outputs.rebuilds }}
+```
+
+Pass the same `release-branch`, `integration-branch`, `stabilization-branch` and `skip-branches` to `reconcile` and `push`. Inside `build-command`, `$RECONCILE_BASE_BRANCH`, `$RECONCILE_BASE_COMMIT`, `$RECONCILE_HEAD_BRANCH` and `$RECONCILE_HEAD_COMMIT` name the pull request and its base.
+
+**What is trusted and what is not:**
+
+- **Trusted:** `.gitattributes` on the protected base branch (`dev` or `next`), the workflow on that branch, and anyone who can merge into `main`, `dev` or `next`.
+- **Not trusted:** the code, scripts, packages and `.gitattributes` of an open pull request, and the files the `build` job uploads. `phase: build` runs `build-command` as a fresh unprivileged system user inside `systemd-run` (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectProc=invisible`, `KillMode=control-group`), with a stripped environment (`RECONCILE_*`, `GITHUB_ENV`/`PATH`/`OUTPUT`/`STATE`/`STEP_SUMMARY`, `ACTIONS_*`, `GITHUB_TOKEN` and `*TOKEN` removed), its own temporary `HOME`, and no write access to the runner's home, action folder, temp folder or clone. It fails closed where `systemd` or passwordless `sudo` is missing (it requires a GitHub-hosted Linux runner). Because pull request code cannot use `sudo` or read the runner's memory, it cannot steal `ACTIONS_RUNTIME_TOKEN`, poison the Actions cache of `dev` or `main`, or replace another pull request's artifact; and the `push` job verifies every file against the base branch's `.gitattributes` before pushing only to that pull request's own branch.
+
 ## When a run fails
 
 | The message says                             | What to do                                                                                                                 |
@@ -112,6 +231,9 @@ The script does not receive the token. But it runs your repository's code, and t
 | differs from the tree of the released head   | `main` has something `dev` never had, such as a fix made there directly. Bring it into `dev` yourself, with a pull request |
 | not a push to `main` or `dev`                | The workflow runs for another branch, or the inputs name other branches than `on.push.branches`                            |
 | after-merge.sh failed                        | Merge `next` into a branch of `dev`, fix what the message shows, and open a pull request into `dev`                        |
+| The build command failed                     | Fix the build on that pull request's branch; the other pull requests in the run were still handled                         |
+| requires a Linux runner hosted by GitHub     | Run the `build` job on `ubuntu-latest` (it needs `systemd` and passwordless `sudo` to isolate pull request code)           |
+| Refusing to change files not marked          | The build touched a file not marked `linguist-generated` on the base branch, so nothing was pushed for that pull request   |
 | not the squash of a pull request into it     | Someone pushed to `next` without a pull request. Bring that commit into `dev` yourself, with a pull request                |
 | is not a protected branch                    | Add a ruleset to both branches first                                                                                       |
 | is not a plain branch name                   | Use a branch name with only letters, digits, `.`, `_`, `-` and `/`, up to 200 characters                                   |

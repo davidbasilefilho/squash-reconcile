@@ -17,15 +17,14 @@ import {
   push,
 } from "../src/git.ts"
 import { type GitHubApi, type Pull } from "../src/github.ts"
+import { conflictComment, type Context } from "./context.ts"
 import {
-  conflictComment,
-  type Context,
   gitAccess,
   main,
   readInputs,
+  reconcileIn,
   reconcileIntegration,
   reconcileIntegrationIntoPulls,
-  reconcileIn,
   reconcileReleaseIntoIntegration,
   reconcileStabilizationIntoIntegration,
 } from "./reconcile.ts"

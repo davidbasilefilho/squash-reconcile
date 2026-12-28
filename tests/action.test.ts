@@ -29,6 +29,10 @@ const actions: ReadonlyArray<[string, Record<string, string>]> = [
       RECONCILE_INTEGRATION_BRANCH: "integration-branch",
       RECONCILE_STABILIZATION_BRANCH: "stabilization-branch",
       RECONCILE_SKIP_BRANCHES: "skip-branches",
+      RECONCILE_REBUILD_GENERATED: "rebuild-generated",
+      RECONCILE_PHASE: "phase",
+      RECONCILE_BUILD_COMMAND: "build-command",
+      RECONCILE_REBUILDS: "rebuilds",
     },
   ],
   [
