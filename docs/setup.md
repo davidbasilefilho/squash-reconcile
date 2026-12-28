@@ -65,7 +65,11 @@ The steps are the same, with these differences:
 
 ## What you trust with it
 
+**Put the App on the bypass list of only `dev` and the branch that closes a version.** The action updates the branch of an open pull request like anyone with write access. If another protected branch of yours, such as `1.x`, also lets the App bypass its rules, a pull request from it into `dev` would bring `dev` into it.
+
 **Anyone who can merge into `main`, `dev` or the branch that closes a version controls code that runs with the App's key.** That person could change the workflow, read the key, and push to `dev` past every rule. The key keeps working after the change is reverted.
+
+**Someone who can only push a pull request branch does not get the App's key or the runner's runtime token**, even when [`rebuild-generated`](squash-reconcile.md#rebuilding-generated-files-on-pull-requests) is on. The pull request's build runs in a separate job with no environment, no secrets and only a read-only workflow token, as an unprivileged system user under `systemd-run` so it cannot use `sudo`, read the runner's memory, poison the Actions cache of `dev` or `main`, or replace another pull request's artifact; the push runs in another job that executes nothing from the pull request, reads `linguist-generated` from the protected base branch only, verifies that only regular generated files changed, and pushes only to that pull request's branch.
 
 If you are the only one who can merge, that adds no risk. Before you give someone else merge access, require an approving review on every pull request into `dev`. A review rule for certain files is not enough, because the workflow file is not the only one a job reads.
 

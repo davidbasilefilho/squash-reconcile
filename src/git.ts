@@ -95,7 +95,7 @@ export const authHeaderSecret = (token: string): string =>
  * `gitEnv`, so the raw token would only let a program Git starts while it handles a branch's tree
  * read more than it needs.
  */
-const withheld: ReadonlySet<string> = new Set(["RECONCILE_TOKEN"])
+const withheld: ReadonlySet<string> = new Set(["RECONCILE_TOKEN", "UPDATE_FORK_TOKEN"])
 
 const inherited = () =>
   Object.fromEntries(Object.entries(process.env).filter(([name]) => !withheld.has(name)))
@@ -122,6 +122,27 @@ const run = (dir: string, env: Readonly<Record<string, string>>, args: ReadonlyA
         stdout: result.stdout.toString(),
         stderr: result.stderr.toString(),
       }
+    },
+    catch: () => new GitError({ detail: `Cannot run git ${args[0] ?? ""}` }),
+  })
+
+/** Runs `git <args>` in the clone with `stdin` passed on standard input. */
+export const gitInput = (repo: GitRepo, args: ReadonlyArray<string>, stdin: string | Uint8Array) =>
+  Effect.tryPromise({
+    try: async (): Promise<GitResult> => {
+      const input = typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin
+      const child = Bun.spawn(["git", "-C", repo.dir, ...args], {
+        env: { ...inherited(), ...repo.env },
+        stdin: input,
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      return { code, stdout, stderr }
     },
     catch: () => new GitError({ detail: `Cannot run git ${args[0] ?? ""}` }),
   })
@@ -237,9 +258,61 @@ export const fetchBranches = (repo: GitRepo, names: ReadonlyArray<string>) =>
     return heads
   })
 
+/** A branch advertised by a remote, with its commit id. */
+export interface RemoteHead {
+  readonly name: string
+  readonly sha: string
+}
+
+/**
+ * Lists every branch head advertised by `origin` without downloading objects, using the
+ * credential-carrying environment when there is one.
+ */
+export const listRemoteHeads = (repo: GitRepo) =>
+  remoteGit(repo, ["ls-remote", "--heads", "origin"]).pipe(
+    Effect.flatMap((result) => {
+      if (result.code !== 0)
+        return Effect.fail(
+          new GitError({
+            detail: `git ls-remote failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+          }),
+        )
+      const heads: RemoteHead[] = []
+      for (const line of result.stdout.split("\n")) {
+        const [, sha, name] = /^([0-9a-f]{40})\trefs\/heads\/(.+)$/.exec(line) ?? []
+        if (sha !== undefined && name !== undefined) heads.push({ name, sha })
+      }
+      return Effect.succeed(heads)
+    }),
+  )
+
+/**
+ * Fetches `refspecs` from `remote` without credentials, even when the clone carries `auth` for
+ * `origin`. With `partial`, asks the remote for a blobless fetch so large repositories stay small.
+ */
+export const fetchRemoteRefs = (
+  repo: GitRepo,
+  remote: string,
+  refspecs: ReadonlyArray<string>,
+  options?: { readonly partial?: boolean },
+) =>
+  gitOut(repo, [
+    "fetch",
+    ...(options?.partial === true ? ["--filter=blob:none"] : []),
+    "--no-tags",
+    "--quiet",
+    remote,
+    ...refspecs,
+  ]).pipe(Effect.asVoid)
+
 /** The outcome of a merge attempt, computed from the commits alone. */
 export type MergeResult =
   | { readonly _tag: "Merged"; readonly commit: string }
+  | { readonly _tag: "Conflict"; readonly files: ReadonlyArray<string> }
+
+/** The outcome of computing a merged tree without creating a commit. */
+export type MergeTreeResult =
+  | { readonly _tag: "Merged"; readonly tree: string }
   | { readonly _tag: "Conflict"; readonly files: ReadonlyArray<string> }
 
 /**
@@ -248,6 +321,35 @@ export type MergeResult =
  */
 const ownPath = (path: string, ours: string, theirs: string) =>
   path.replace(new RegExp(`~(?:${ours}|${theirs})(?:_\\d+)?$`), "")
+
+/**
+ * Computes the three-way merge tree of `theirs` onto `ours` relative to an explicit `base` tree or
+ * commit, without a work tree or a commit. A conflict names the conflicting paths.
+ */
+export const mergeWithBase = (repo: GitRepo, base: string, ours: string, theirs: string) =>
+  Effect.gen(function* () {
+    const result = yield* git(repo, [
+      "merge-tree",
+      "--write-tree",
+      "--name-only",
+      "--no-messages",
+      "-z",
+      `--merge-base=${base}`,
+      ours,
+      theirs,
+    ])
+    const [tree, ...rest] = result.stdout.split("\0")
+    if (result.code === 1) {
+      const paths = rest.filter((file) => file !== "")
+      const files = [...new Set(paths.map((path) => ownPath(path, ours, theirs)))]
+      if (files.length > 0) return { _tag: "Conflict", files } as const satisfies MergeTreeResult
+    }
+    if (result.code !== 0 || tree === undefined || !fullSha.test(tree))
+      return yield* new GitError({
+        detail: `git merge-tree failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+      })
+    return { _tag: "Merged", tree } as const satisfies MergeTreeResult
+  })
 
 /**
  * Merges `theirs` into `ours` with a merge commit whose parents are `ours` then `theirs`, without a
@@ -490,12 +592,137 @@ export const textOf = (repo: GitRepo, commit: string, path: string) =>
     return yield* gitOut(repo, ["cat-file", "blob", file.object])
   })
 
+/** The raw bytes of a blob object, preserved without text decoding. */
+export const blobBytes = (repo: GitRepo, object: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const child = Bun.spawn(["git", "-C", repo.dir, "cat-file", "blob", object], {
+        env: { ...inherited(), ...repo.env },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [bytes, stderr, code] = await Promise.all([
+        new Response(child.stdout).bytes(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      if (code !== 0) throw new Error(stderr.trim().slice(-400) || `exit ${code}`)
+      return bytes
+    },
+    catch: (cause) =>
+      new GitError({
+        detail: `git cat-file failed for ${object}: ${cause instanceof Error ? cause.message : "unreadable blob"}`,
+      }),
+  })
+
+/** Stores `bytes` in the clone's object database as a blob and returns its object id. */
+export const hashObject = (repo: GitRepo, bytes: Uint8Array) =>
+  gitInput(repo, ["hash-object", "-w", "--stdin"], bytes).pipe(
+    Effect.flatMap((result) => {
+      const sha = result.stdout.trim()
+      if (result.code === 0 && fullSha.test(sha)) return Effect.succeed(sha)
+      return Effect.fail(
+        new GitError({
+          detail: `git hash-object failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+        }),
+      )
+    }),
+  )
+
+/** One path that changed between two trees or commits. */
+export interface TreeChange {
+  readonly status: string
+  readonly mode: string
+  readonly object: string
+  readonly path: string
+}
+
+/** The raw path changes between `from` and `to`, without rename detection. */
+export const diffTreeRaw = (repo: GitRepo, from: string, to: string) =>
+  git(repo, ["diff-tree", "-r", "--no-renames", "--raw", "-z", from, to]).pipe(
+    Effect.flatMap((result) => {
+      if (result.code !== 0)
+        return Effect.fail(
+          new GitError({
+            detail: `git diff-tree failed (${result.code}): ${`${result.stderr}${result.stdout}`.trim().slice(-400)}`,
+          }),
+        )
+      if (result.stdout === "") return Effect.succeed<ReadonlyArray<TreeChange>>([])
+      const parts = result.stdout.split("\0")
+      const changes: TreeChange[] = []
+      for (let index = 0; index + 1 < parts.length; index += 2) {
+        const header = parts[index] ?? ""
+        const path = parts[index + 1] ?? ""
+        const match = /^:\d{6} (\d{6}) [0-9a-f]{40} ([0-9a-f]{40}) ([A-Z])$/.exec(header)
+        if (match !== null && path !== "")
+          changes.push({
+            mode: match[1] ?? "",
+            object: match[2] ?? "",
+            status: match[3] ?? "",
+            path,
+          })
+      }
+      return Effect.succeed<ReadonlyArray<TreeChange>>(changes)
+    }),
+  )
+
+/** A regular file entry to write into a tree. */
+export interface TreeEntry {
+  readonly path: string
+  readonly mode: "100644" | "100755"
+  readonly object: string
+}
+
+/**
+ * Builds a tree from `baseCommit` with `deleted` paths removed and `files` added or replaced, using
+ * a private index and no work tree.
+ */
+export const applyTreeFiles = (
+  repo: GitRepo,
+  baseCommit: string,
+  files: ReadonlyArray<TreeEntry>,
+  deleted: ReadonlyArray<string>,
+) =>
+  Effect.gen(function* () {
+    const index = withIndex(repo, "reconcile-apply-index")
+    yield* gitOut(index, ["read-tree", baseCommit])
+    if (deleted.length > 0) {
+      const removed = yield* gitInput(
+        index,
+        ["update-index", "--force-remove", "-z", "--stdin"],
+        `${deleted.join("\0")}\0`,
+      )
+      if (removed.code !== 0)
+        return yield* new GitError({
+          detail: `git update-index --force-remove failed (${removed.code}): ${removed.stderr.trim().slice(-400)}`,
+        })
+    }
+    if (files.length > 0) {
+      const lines = files.map((file) => `${file.mode} ${file.object}\t${file.path}\0`).join("")
+      const updated = yield* gitInput(
+        index,
+        ["update-index", "--replace", "-z", "--index-info"],
+        lines,
+      )
+      if (updated.code !== 0)
+        return yield* new GitError({
+          detail: `git update-index --index-info failed (${updated.code}): ${updated.stderr.trim().slice(-400)}`,
+        })
+    }
+    return yield* gitOut(index, ["write-tree"])
+  })
+
 /**
  * Checks `commit` out in `dir`, an empty folder, as a repository of its own that also holds
- * `other`. It does not know the clone, so a program that runs there cannot reach the clone's
+ * `others`. It does not know the clone, so a program that runs there cannot reach the clone's
  * configuration, which `git push` reads together with the credential.
  */
-export const checkOutIn = (repo: GitRepo, dir: string, commit: string, other: string) =>
+export const checkOutIn = (
+  repo: GitRepo,
+  dir: string,
+  commit: string,
+  ...others: ReadonlyArray<string>
+) =>
   Effect.gen(function* () {
     const files: GitRepo = { dir, env: repo.env }
     const source = pathToFileURL(repo.dir).href
@@ -508,7 +735,7 @@ export const checkOutIn = (repo: GitRepo, dir: string, commit: string, other: st
       "--depth=1",
       source,
       commit,
-      other,
+      ...others,
     ])
     yield* gitOut(files, ["checkout", "--quiet", "--detach", commit])
   })
@@ -547,7 +774,100 @@ export const mergeOurs = (repo: GitRepo, ours: string, theirs: string, message: 
     return yield* commitTree(repo, tree, ours, theirs, message)
   })
 
-const commitTree = (repo: GitRepo, tree: string, first: string, second: string, message: string) =>
+/**
+ * The tree of `commit` without the files matching `patterns`, evaluated in order in the syntax of
+ * `Bun.Glob` where a leading `!` keeps matching files again. Runs in a temporary index so no work
+ * tree is checked out.
+ */
+export const treeWithout = (repo: GitRepo, commit: string, patterns: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    if (patterns.length === 0) return yield* treeOf(repo, commit)
+    const rules = patterns.map((pattern) => {
+      const negate = pattern.startsWith("!")
+      return { negate, glob: new Bun.Glob(negate ? pattern.slice(1) : pattern) }
+    })
+    const output = yield* gitOut(repo, ["ls-tree", "-r", "-z", "--name-only", commit])
+    const excluded = output.split("\0").filter((path) => {
+      if (path === "") return false
+      let drop = false
+      for (const rule of rules) if (rule.glob.match(path)) drop = !rule.negate
+      return drop
+    })
+    if (excluded.length === 0) return yield* treeOf(repo, commit)
+    const index = withIndex(repo, "update-fork-prune-index")
+    yield* gitOut(index, ["read-tree", commit])
+    const removed = yield* Effect.tryPromise({
+      try: async (): Promise<GitResult> => {
+        const stdin = Buffer.from(excluded.map((path) => `${path}\0`).join(""))
+        const result =
+          await $`git -C ${index.dir} update-index -z --force-remove --stdin < ${stdin}`
+            .env({ ...inherited(), ...index.env })
+            .quiet()
+            .nothrow()
+        return {
+          code: result.exitCode,
+          stdout: result.stdout.toString(),
+          stderr: result.stderr.toString(),
+        }
+      },
+      catch: () => new GitError({ detail: "Cannot run git update-index" }),
+    })
+    if (removed.code !== 0)
+      return yield* new GitError({
+        detail: `git update-index failed (${removed.code}): ${removed.stderr.trim().slice(-400)}`,
+      })
+    return yield* gitOut(index, ["write-tree"])
+  })
+
+/** Optional author and committer fields overriding the clone's identity for one commit. */
+export interface CommitMeta {
+  readonly authorName?: string
+  readonly authorEmail?: string
+  readonly authorDate?: string
+  readonly committerDate?: string
+}
+
+/**
+ * Records a commit object for `tree` with the given `parents`, `message` and optional author and
+ * committer metadata, without moving any branch or touching a work tree.
+ */
+export const commitTreeWith = (
+  repo: GitRepo,
+  tree: string,
+  parents: ReadonlyArray<string>,
+  message: string,
+  meta?: CommitMeta,
+) => {
+  const override: Record<string, string> = {}
+  if (meta?.authorName !== undefined) override["GIT_AUTHOR_NAME"] = meta.authorName
+  if (meta?.authorEmail !== undefined) override["GIT_AUTHOR_EMAIL"] = meta.authorEmail
+  if (meta?.authorDate !== undefined) override["GIT_AUTHOR_DATE"] = meta.authorDate
+  if (meta?.committerDate !== undefined) override["GIT_COMMITTER_DATE"] = meta.committerDate
+  const args = ["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-m", message]
+  return run(repo.dir, { ...repo.env, ...override }, args).pipe(
+    Effect.flatMap((result) => {
+      if (result.code !== 0)
+        return Effect.fail(
+          new GitError({
+            detail: `git commit-tree failed (${result.code}): ${`${result.stderr}${result.stdout}`.trim().slice(-400)}`,
+          }),
+        )
+      const sha = result.stdout.trim()
+      return fullSha.test(sha)
+        ? Effect.succeed(sha)
+        : Effect.fail(new GitError({ detail: "git commit-tree printed no commit id" }))
+    }),
+  )
+}
+
+/** Creates a merge commit with tree `tree`, parents `first` then `second`, and message `message`. */
+export const commitTree = (
+  repo: GitRepo,
+  tree: string,
+  first: string,
+  second: string,
+  message: string,
+) =>
   gitOut(repo, ["commit-tree", tree, "-p", first, "-p", second, "-m", message]).pipe(
     Effect.flatMap((sha) =>
       fullSha.test(sha)
@@ -562,6 +882,38 @@ export type PushResult =
   | { readonly _tag: "Raced"; readonly detail: string }
   | { readonly _tag: "Protected"; readonly detail: string }
   | { readonly _tag: "Refused"; readonly detail: string }
+
+const classifyPush = (result: GitResult): PushResult => {
+  if (result.code === 0) return { _tag: "Pushed" } as const
+  // Classify on the whole output: the reason is not always in its last lines.
+  const output = `${result.stderr}\n${result.stdout}`.trim()
+  // One line, so no output of the remote can start a workflow command in the log.
+  const detail = output.slice(-400).replace(/\s+/g, " ")
+  if (
+    /non-fast-forward|fetch first|stale info|already exists|cannot lock ref|failed to update ref|but expected/i.test(
+      output,
+    )
+  )
+    return { _tag: "Raced", detail } as const
+  if (/GH006|GH013|protected branch|repository rule violations/i.test(output))
+    return { _tag: "Protected", detail } as const
+  return { _tag: "Refused", detail } as const
+}
+
+/**
+ * Creates `refs/heads/<branch>` at `commit` only while no such branch exists on `origin`: the empty
+ * lease makes the server refuse if another run created the branch first, so nothing is ever
+ * overwritten.
+ */
+export const createBranch = (repo: GitRepo, commit: string, branch: string) =>
+  remoteGit(repo, [
+    "push",
+    "--quiet",
+    "--porcelain",
+    `--force-with-lease=refs/heads/${branch}:`,
+    "origin",
+    `${commit}:refs/heads/${branch}`,
+  ]).pipe(Effect.map(classifyPush))
 
 /**
  * Pushes `commit` to `refs/heads/<branch>` only while the branch is exactly `expected`, the commit
@@ -585,18 +937,5 @@ export const push = (repo: GitRepo, commit: string, branch: string, expected: st
       "origin",
       `${commit}:refs/heads/${branch}`,
     ])
-    if (result.code === 0) return { _tag: "Pushed" } as const
-    // Classify on the whole output: the reason is not always in its last lines.
-    const output = `${result.stderr}\n${result.stdout}`.trim()
-    // One line, so no output of the remote can start a workflow command in the log.
-    const detail = output.slice(-400).replace(/\s+/g, " ")
-    if (
-      /non-fast-forward|fetch first|stale info|already exists|cannot lock ref|failed to update ref|but expected/i.test(
-        output,
-      )
-    )
-      return { _tag: "Raced", detail } as const
-    if (/GH006|GH013|protected branch|repository rule violations/i.test(output))
-      return { _tag: "Protected", detail } as const
-    return { _tag: "Refused", detail } as const
+    return classifyPush(result)
   })

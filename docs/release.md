@@ -95,20 +95,24 @@ with:
 
 A version such as `0.3.0` then becomes `0.3.0-dev.2026-12-26.19-34-34.g9feec6b`, with the time of the commit in UTC and its short hash. So each commit has its own version, and you raise the number only once per release. A version that already says it is a pre-release, such as `0.3.0-beta.1`, stays as it is.
 
+To write that part yourself, set `prerelease-format`. With `dev.{number}`, the version becomes `0.3.0-dev.128`: `{number}` is how many commits the history of the commit holds, those of merged branches included. The others are `{date}`, `{time}` and `{sha}`, the short hash. The format needs `{sha}` or `{number}`, so that each commit has its own version.
+
 A pre-release never becomes the latest release of the repository.
 
 ## Inputs
 
-| Input          | Default               | What it is                                                                                      |
-| -------------- | --------------------- | ----------------------------------------------------------------------------------------------- |
-| `token`        | the workflow's token  | A token that can write Contents                                                                 |
-| `version`      | none                  | The version, such as `1.2.3`, when an earlier step knows it. Empty reads it from `version-file` |
-| `version-file` | `package.json`        | The file with the version: a JSON file with a `version`, or a `Cargo.toml`, also of a workspace |
-| `prerelease`   | `false`               | Whether this is a [pre-release](#pre-releases)                                                  |
-| `tag-prefix`   | `v`                   | What the tag has before the version, such as `my-app-`                                          |
-| `name`         | the repository's name | What the title has before the version                                                           |
-| `files`        | none                  | The [files](#with-files) of the release, one path or pattern per line                           |
-| `notes`        | none                  | The text of the release. Empty lets GitHub list the pull requests merged since the last release |
+| Input               | Default                    | What it is                                                                                                  |
+| ------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `token`             | the workflow's token       | A token that can write Contents                                                                             |
+| `version`           | none                       | The version, such as `1.2.3`, when an earlier step knows it. Empty reads it from `version-file`             |
+| `version-file`      | `package.json`             | The file with the version: a JSON file with a `version`, or a `Cargo.toml`, also of a workspace             |
+| `prerelease`        | `false`                    | Whether this is a [pre-release](#pre-releases)                                                              |
+| `tag-prefix`        | `v`                        | What the tag has before the version, such as `my-app-`                                                      |
+| `name`              | the repository's name      | What the title has before the version                                                                       |
+| `title`             | `{name} {version}`         | A template for the title of the release. Allowed fields: `{name}`, `{version}` and `{tag}`                  |
+| `prerelease-format` | `dev.{date}.{time}.g{sha}` | What follows `-` on a [pre-release](#pre-releases). Allowed fields: `{date}`, `{time}`, `{sha}`, `{number}` |
+| `files`             | none                       | The [files](#with-files) of the release, one path or pattern per line                                       |
+| `notes`             | none                       | The text of the release. Empty lets GitHub list the pull requests merged since the last release             |
 
 The version is always three numbers, with an optional pre-release part. The list of pull requests of a stable release starts at the newest stable tag of an older version, whatever pre-releases came in between.
 

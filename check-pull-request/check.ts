@@ -1,15 +1,23 @@
-import { Console, Effect, Schema } from "effect"
+import { Effect, Schema } from "effect"
 
 import {
+  hideInLog,
   isPlainBranch,
   readFlag,
   readRepository,
   readToken,
   reportErrors,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import { type GitHubClient, makeClient, open, orAbsent } from "../src/github.ts"
-import { isPlainVersion, readVersionFile, versionAt } from "../src/version.ts"
+import {
+  isPlainVersion,
+  matchesVersionPattern,
+  readVersionFile,
+  readVersionPattern,
+  versionAt,
+} from "../src/version.ts"
 import { describeTitle, type Grammar, isTitle, readGrammar } from "./title.ts"
 
 const Repo = open({ id: Schema.Number, full_name: Schema.String })
@@ -49,6 +57,12 @@ const FileSchema = open({
   previous_filename: Schema.optionalKey(Schema.String),
 })
 
+/** The patterns of branches that may enter one base branch. */
+interface BranchRule {
+  readonly patterns: ReadonlyArray<string>
+  readonly globs: ReadonlyArray<Bun.Glob>
+}
+
 /** The rules a pull request has to follow. */
 export interface Rules {
   /** The titles that are accepted, or undefined for any. */
@@ -56,9 +70,13 @@ export interface Rules {
   readonly releaseBranch: string
   /** The one branch that may enter the release branch, or undefined for any. */
   readonly sourceBranch?: string
+  /** Which branches of the repository may enter which base, or undefined for no restriction. */
+  readonly branches?: ReadonlyMap<string, BranchRule>
   readonly allowForks: boolean
   /** The file whose version is checked, or undefined for none. */
   readonly versionFile?: string
+  /** Three dot-separated parts of a number or `*` that the version has to match. */
+  readonly versionPattern: string
   /** Patterns of the files that can change without a new version. */
   readonly versionIgnore: ReadonlyArray<string>
 }
@@ -73,10 +91,58 @@ export interface Inputs {
   readonly rules: Rules
 }
 
+const readBranches = (text: string) =>
+  Effect.gen(function* () {
+    const lines = text
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "")
+    if (lines.length === 0) return undefined
+    const rules = new Map<string, BranchRule>()
+    for (const line of lines) {
+      const colon = line.indexOf(":")
+      if (colon === -1)
+        return yield* new Usage({
+          detail: `branches has the line ${JSON.stringify(line)}. Write the base, a colon, and the branch patterns, such as "dev: feat/** fix/**"`,
+        })
+      const base = line.slice(0, colon).trim()
+      if (!isPlainBranch(base))
+        return yield* new Usage({
+          detail: `branches has the base ${JSON.stringify(base)}, which is not a plain branch name`,
+        })
+      if (rules.has(base))
+        return yield* new Usage({
+          detail: `branches lists ${base} more than once. Put all patterns for ${base} on one line`,
+        })
+      const patterns = line
+        .slice(colon + 1)
+        .split(/[\s,]+/)
+        .filter((pattern) => pattern !== "")
+      if (patterns.length === 0)
+        return yield* new Usage({
+          detail: `branches has no patterns for ${base}. Write at least one branch name or glob after the colon, such as "${base}: feat/**"`,
+        })
+      const globs: Bun.Glob[] = []
+      for (const pattern of patterns) {
+        const glob = yield* Effect.try({
+          try: () => new Bun.Glob(pattern),
+          catch: () =>
+            new Usage({
+              detail: `branches has the pattern ${JSON.stringify(pattern)} for ${base}, which is not a valid glob`,
+            }),
+        })
+        globs.push(glob)
+      }
+      rules.set(base, { patterns, globs })
+    }
+    return rules as ReadonlyMap<string, BranchRule>
+  })
+
 /**
  * Reads and checks the inputs from the environment the action sets: `CHECK_TOKEN`, `CHECK_TITLE`,
- * `CHECK_TYPES`, `CHECK_EMOJIS`, `CHECK_SCOPES`, `CHECK_RELEASE_BRANCH`, `CHECK_SOURCE_BRANCH`,
- * `CHECK_ALLOW_FORKS`, `CHECK_VERSION_FILE` and `CHECK_VERSION_IGNORE` (one glob per line), and
+ * `CHECK_TYPES`, `CHECK_EMOJIS`, `CHECK_SCOPES`, `CHECK_TITLE_PATTERN`, `CHECK_TITLE_HELP`,
+ * `CHECK_RELEASE_BRANCH`, `CHECK_SOURCE_BRANCH`, `CHECK_BRANCHES`, `CHECK_ALLOW_FORKS`,
+ * `CHECK_VERSION_FILE`, `CHECK_VERSION_PATTERN` and `CHECK_VERSION_IGNORE` (one glob per line), and
  * from the run `GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`, `GITHUB_SHA` and `GITHUB_REPOSITORY`.
  */
 export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
@@ -89,6 +155,8 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       types: input("CHECK_TYPES"),
       emojis: input("CHECK_EMOJIS"),
       scopes: input("CHECK_SCOPES"),
+      pattern: input("CHECK_TITLE_PATTERN"),
+      help: input("CHECK_TITLE_HELP"),
     })
     const releaseBranch = input("CHECK_RELEASE_BRANCH")
     const sourceBranch = input("CHECK_SOURCE_BRANCH")
@@ -98,9 +166,11 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       return yield* usage("source-branch is not a plain branch name")
     if (sourceBranch === releaseBranch)
       return yield* usage("release-branch and source-branch must differ")
+    const branches = yield* readBranches(env["CHECK_BRANCHES"] ?? "")
     const allowForks = yield* readFlag("allow-forks", input("CHECK_ALLOW_FORKS"))
     const file = input("CHECK_VERSION_FILE")
     const versionFile = file === "" ? undefined : yield* readVersionFile(file)
+    const versionPattern = yield* readVersionPattern(input("CHECK_VERSION_PATTERN") || "*.*.*")
     const versionIgnore = input("CHECK_VERSION_IGNORE")
       .split("\n")
       .map((line) => line.trim())
@@ -130,9 +200,11 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       rules: {
         releaseBranch,
         allowForks,
+        versionPattern,
         versionIgnore,
         ...(titles ? { grammar } : {}),
         ...(sourceBranch === "" ? {} : { sourceBranch }),
+        ...(branches === undefined ? {} : { branches }),
         ...(versionFile === undefined ? {} : { versionFile }),
       },
     } satisfies Inputs
@@ -150,12 +222,14 @@ const readEvent = (path: string) =>
 
 // --- the checks: each gives the problems it finds -------------------------------------------
 
-const checkTitle = ({ grammar }: Rules, { title }: PullRequest) =>
-  grammar === undefined || isTitle(grammar, title)
-    ? []
-    : [
-        `The title ${JSON.stringify(title)} does not have the right form. Edit it to ${describeTitle(grammar)}`,
-      ]
+const checkTitle = ({ grammar }: Rules, { title }: PullRequest) => {
+  if (grammar === undefined || isTitle(grammar, title)) return []
+  const problem =
+    "pattern" in grammar
+      ? grammar.help || `Match the pattern ${grammar.source}`
+      : `Edit it to ${describeTitle(grammar)}`
+  return [`The title ${JSON.stringify(title)} does not have the right form. ${problem}`]
+}
 
 /** The problem of a release branch that is not there, without which no rule about it can apply. */
 const checkReleaseBranch = (client: GitHubClient, { releaseBranch }: Rules) =>
@@ -169,36 +243,68 @@ const checkReleaseBranch = (client: GitHubClient, { releaseBranch }: Rules) =>
 
 const checkBranches = (client: GitHubClient, rules: Rules, { head, base }: PullRequest) =>
   Effect.gen(function* () {
-    const { releaseBranch, sourceBranch } = rules
+    const { releaseBranch, sourceBranch, branches } = rules
     const ours = head.repo?.id === base.repo.id
-    if (base.ref !== releaseBranch || sourceBranch === undefined) {
-      const missing = sourceBranch === undefined ? [] : yield* checkReleaseBranch(client, rules)
-      return ours || rules.allowForks
-        ? missing
-        : [
-            ...missing,
-            `The pull request comes from a fork. Push the branch to ${base.repo.full_name} and open the pull request from there`,
-          ]
+    const problems: string[] = []
+    let forkReported = false
+
+    if (sourceBranch !== undefined) {
+      if (base.ref === releaseBranch) {
+        if (!ours || head.ref !== sourceBranch) {
+          problems.push(
+            `Only ${sourceBranch} of ${base.repo.full_name} may open a pull request into ${releaseBranch}. Change the base of this one to ${sourceBranch}`,
+          )
+          if (!ours) forkReported = true
+        } else {
+          // The name alone proves nothing, so the head is compared with the branch as it is now.
+          const live = yield* orAbsent(
+            client.get(BranchSchema, `/branches/${encodeURIComponent(sourceBranch)}`),
+          )
+          if (live === undefined)
+            problems.push(
+              `The branch ${sourceBranch} does not exist. Restore it, or change source-branch`,
+            )
+          else if (!live.protected)
+            problems.push(
+              `The branch ${sourceBranch} is not protected. Add a ruleset that requires pull requests to it, and run the check again`,
+            )
+          else if (live.commit.sha !== head.sha)
+            problems.push(
+              `${sourceBranch} has moved since this run started. Wait for the run of its newest commit, or push to ${sourceBranch} again`,
+            )
+        }
+      } else {
+        problems.push(...(yield* checkReleaseBranch(client, rules)))
+      }
     }
-    if (!ours || head.ref !== sourceBranch)
-      return [
-        `Only ${sourceBranch} of ${base.repo.full_name} may open a pull request into ${releaseBranch}. Change the base of this one to ${sourceBranch}`,
-      ]
-    // The name alone proves nothing, so the head is compared with the branch as it is now.
-    const live = yield* orAbsent(
-      client.get(BranchSchema, `/branches/${encodeURIComponent(sourceBranch)}`),
-    )
-    if (live === undefined)
-      return [`The branch ${sourceBranch} does not exist. Restore it, or change source-branch`]
-    if (!live.protected)
-      return [
-        `The branch ${sourceBranch} is not protected. Add a ruleset that requires pull requests to it, and run the check again`,
-      ]
-    return live.commit.sha === head.sha
-      ? []
-      : [
-          `${sourceBranch} has moved since this run started. Wait for the run of its newest commit, or push to ${sourceBranch} again`,
-        ]
+
+    if (branches !== undefined) {
+      const allowed = branches.get(base.ref)
+      if (allowed === undefined) {
+        problems.push(
+          `Pull requests into ${base.ref} are not allowed. Allowed base branches: ${[...branches.keys()].join(", ")}`,
+        )
+      } else if (!ours) {
+        // A fork cannot pass as a branch of the repository through its name.
+        if (!forkReported) {
+          problems.push(
+            `Only branches matching ${allowed.patterns.join(", ")} of ${base.repo.full_name} may open a pull request into ${base.ref}. Push the branch to ${base.repo.full_name} and open the pull request from there`,
+          )
+          forkReported = true
+        }
+      } else if (!allowed.globs.some((glob) => glob.match(head.ref))) {
+        problems.push(
+          `Only branches matching ${allowed.patterns.join(", ")} of ${base.repo.full_name} may open a pull request into ${base.ref}, not ${head.ref}. Rename the branch or change its base`,
+        )
+      }
+    }
+
+    if (!ours && !rules.allowForks && !forkReported)
+      problems.push(
+        `The pull request comes from a fork. Push the branch to ${base.repo.full_name} and open the pull request from there`,
+      )
+
+    return problems
   })
 
 /**
@@ -249,14 +355,19 @@ const checkVersion = (
       return [
         `The version ${version} in ${versionFile} is not three numbers. Write the version to release next, such as ${nextVersion(version)}`,
       ]
+    const problems: string[] = []
+    if (!matchesVersionPattern(version, rules.versionPattern))
+      problems.push(
+        `The version ${version} in ${versionFile} does not match ${rules.versionPattern}. Write a version that matches ${rules.versionPattern}`,
+      )
     const released = yield* versionAt(client, versionFile, releaseBranch)
     // Either nothing was released yet, or the branch is not there at all.
-    if (released === undefined) return yield* checkReleaseBranch(client, rules)
-    return Bun.semver.order(version, released) > 0
-      ? []
-      : [
-          `The version ${version} in ${versionFile} must be higher than ${released}, the one on ${releaseBranch}. Raise it, for example to ${nextVersion(released)}`,
-        ]
+    if (released === undefined) return [...problems, ...(yield* checkReleaseBranch(client, rules))]
+    if (Bun.semver.order(version, released) <= 0)
+      problems.push(
+        `The version ${version} in ${versionFile} must be higher than ${released}, the one on ${releaseBranch}. Raise it, for example to ${nextVersion(released)}`,
+      )
+    return problems
   })
 
 /**
@@ -304,9 +415,9 @@ export const findProblems = (
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
+    yield* hideInLog(env, inputs.token)
     const event = yield* readEvent(inputs.eventPath)
     const problems = yield* findProblems(makeClient(inputs), inputs.rules, event, inputs.merged)
     if (problems.length > 0) return yield* reportErrors(problems)
-    yield* Console.log("Found no problem in the pull request")
+    yield* showInLog("Found no problem in the pull request")
   }).pipe(Effect.catch((error: Usage) => reportErrors([`${error._tag}: ${error.message}`])))

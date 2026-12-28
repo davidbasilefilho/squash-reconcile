@@ -19,6 +19,8 @@ Squash Reconcile, whose key can push to a protected branch:
 - Merges run without a work tree, in a new clone outside the action's folder.
 - Branch names are checked before they reach Git.
 - Only fetch and push receive the token. The after-merge script of a repository gets neither the token nor a link to the clone.
+- Code of a pull request runs only in the build phase, which has no secret, as a user of its own that can write only to its own folders.
+- The push phase takes nothing from a build on trust: the files belong to that pull request and its commits, are regular, are marked `linguist-generated` on the protected base branch, and are not under `.github/`.
 
 Release:
 
