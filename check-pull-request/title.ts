@@ -2,15 +2,24 @@ import { Effect } from "effect"
 
 import { Usage } from "../src/action.ts"
 
-/** The titles a repository accepts, in the form of Conventional Commits. */
-export interface Grammar {
-  /** The types of a title without an emoji. */
-  readonly types: ReadonlyArray<string>
-  /** The types each emoji may lead. Empty means that titles have no emoji. */
-  readonly emojis: ReadonlyMap<string, ReadonlyArray<string>>
-  /** The scopes a title may name. Empty means any. */
-  readonly scopes: ReadonlyArray<string>
-}
+/** The titles a repository accepts: Conventional Commits, or a regular expression of its own. */
+export type Grammar =
+  | {
+      /** The types of a title without an emoji. */
+      readonly types: ReadonlyArray<string>
+      /** The types each emoji may lead. Empty means that titles have no emoji. */
+      readonly emojis: ReadonlyMap<string, ReadonlyArray<string>>
+      /** The scopes a title may name. Empty means any. */
+      readonly scopes: ReadonlyArray<string>
+    }
+  | {
+      /** A regular expression the whole title has to match. */
+      readonly pattern: RegExp
+      /** The pattern as the repository wrote it. */
+      readonly source: string
+      /** What to show when a title does not match. */
+      readonly help: string
+    }
 
 /** The usual types of Conventional Commits. */
 const usualTypes = [
@@ -41,12 +50,37 @@ export interface TitleInputs {
   readonly emojis: string
   /** Names separated by spaces, commas or lines. */
   readonly scopes: string
+  /** A regular expression the whole title has to match, replacing the other rules. */
+  readonly pattern?: string
+  /** The sentence shown when a title does not match `pattern`. */
+  readonly help?: string
 }
 
-/** Reads the grammar from the inputs `types`, `emojis` and `scopes`. */
+/** Reads the grammar from the inputs `types`, `emojis`, `scopes`, `title-pattern` and `title-help`. */
 export const readGrammar = (inputs: TitleInputs) =>
   Effect.gen(function* () {
     const listed = words(inputs.types)
+    const scopes = words(inputs.scopes)
+    const pattern = (inputs.pattern ?? "").trim()
+    const help = (inputs.help ?? "").trim()
+    if (pattern !== "") {
+      if (listed.length > 0 || inputs.emojis.trim() !== "" || scopes.length > 0)
+        return yield* new Usage({
+          detail: "Set title-pattern alone, without types, emojis or scopes",
+        })
+      const compiled = yield* Effect.try({
+        try: () => new RegExp(`^(?:${pattern})$`),
+        catch: () =>
+          new Usage({
+            detail: `title-pattern is not a valid regular expression: ${JSON.stringify(pattern)}`,
+          }),
+      })
+      return { pattern: compiled, source: pattern, help } satisfies Grammar
+    }
+    if (help !== "")
+      return yield* new Usage({
+        detail: "title-help needs title-pattern, which sets the pattern the title has to match",
+      })
     const odd = listed.find((name) => !type.test(name))
     if (odd !== undefined)
       return yield* new Usage({
@@ -65,7 +99,6 @@ export const readGrammar = (inputs: TitleInputs) =>
       return yield* new Usage({
         detail: "Set types or emojis, not both. The lines of emojis already name the types",
       })
-    const scopes = words(inputs.scopes)
     const bad = scopes.find((name) => !scope.test(name))
     if (bad !== undefined)
       return yield* new Usage({
@@ -74,8 +107,13 @@ export const readGrammar = (inputs: TitleInputs) =>
     return { types: listed.length > 0 ? listed : usualTypes, emojis, scopes } satisfies Grammar
   })
 
-/** Whether `title` follows the grammar: `<type>(<scope>): <summary>`, after its emoji if any. */
-export const isTitle = ({ types, emojis, scopes }: Grammar, title: string): boolean => {
+/** Whether `title` follows the grammar: Conventional Commits, or the configured regular expression. */
+export const isTitle = (grammar: Grammar, title: string): boolean => {
+  if ("pattern" in grammar) {
+    const found = grammar.pattern.exec(title)
+    return found !== null && found[0] === title
+  }
+  const { types, emojis, scopes } = grammar
   const [, lead, named = "", about] =
     /^(?:([^\sA-Za-z]\S*) )?([a-z][a-z0-9-]*)(?:\(([^()\s]+)\))?!?: \S/.exec(title) ?? []
   const allowed = lead === undefined && emojis.size === 0 ? types : emojis.get(lead ?? "")
@@ -84,7 +122,9 @@ export const isTitle = ({ types, emojis, scopes }: Grammar, title: string): bool
 }
 
 /** The form of a title in the grammar, in words, with an example. */
-export const describeTitle = ({ types, emojis, scopes }: Grammar): string => {
+export const describeTitle = (grammar: Grammar): string => {
+  if ("pattern" in grammar) return grammar.help || `a match for ${grammar.source}`
+  const { types, emojis, scopes } = grammar
   const [first] = emojis
   const lead = first === undefined ? "" : "<emoji> "
   const form =
