@@ -4,7 +4,7 @@
 
 Ready-made GitHub Actions for the routine work of a repository: checking pull requests, publishing releases and keeping branches together.
 
-[Install](#-how-do-i-install-it) · [Setup](docs/setup.md) · [Squash Reconcile](docs/squash-reconcile.md) · [Release](docs/release.md) · [Check Pull Request](docs/check-pull-request.md)
+[Install](#-how-do-i-install-it) · [Setup](docs/setup.md) · [Squash Reconcile](docs/squash-reconcile.md) · [Release](docs/release.md) · [Check Pull Request](docs/check-pull-request.md) · [Apply Settings](docs/apply-settings.md) · [Clean Branches](docs/clean-branches.md) · [Update Fork](docs/update-fork.md)
 
 </div>
 
@@ -25,7 +25,7 @@ An action knows nothing about your project. When one repository needs something 
 
 ## 📦 How do I install it?
 
-For `release` and `check-pull-request`, copy the workflow from the page of the action ([release](docs/release.md#how-to-use-it), [check-pull-request](docs/check-pull-request.md#how-to-use-it)). There is nothing else to set up.
+For `release`, `check-pull-request` and `clean-branches`, copy the workflow from the page of the action ([release](docs/release.md#how-to-use-it), [check-pull-request](docs/check-pull-request.md#how-to-use-it), [clean-branches](docs/clean-branches.md#how-to-use-it)). There is nothing else to set up. The pages of [`apply-settings`](docs/apply-settings.md) and [`update-fork`](docs/update-fork.md) say what each one needs first.
 
 `squash-reconcile` takes a few minutes, once per repository:
 
