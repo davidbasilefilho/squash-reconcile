@@ -16,6 +16,7 @@
     "squash-reconcile",
     "release",
     "check-pull-request",
+    "update-fork",
     "src",
     "scripts",
     "tests",

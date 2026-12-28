@@ -95,7 +95,7 @@ export const authHeaderSecret = (token: string): string =>
  * `gitEnv`, so the raw token would only let a program Git starts while it handles a branch's tree
  * read more than it needs.
  */
-const withheld: ReadonlySet<string> = new Set(["RECONCILE_TOKEN"])
+const withheld: ReadonlySet<string> = new Set(["RECONCILE_TOKEN", "UPDATE_FORK_TOKEN"])
 
 const inherited = () =>
   Object.fromEntries(Object.entries(process.env).filter(([name]) => !withheld.has(name)))
@@ -211,15 +211,22 @@ export const fetchBranch = (repo: GitRepo, name: string) =>
 /**
  * Fetches several branches in one round trip and returns each one's commit, or undefined for a
  * branch the remote does not have. A single fetch fails as a whole when one ref is missing, so only
- * then does it fall back to one fetch per branch.
+ * then does it fall back to one fetch per branch. With `partial`, asks the remote for a blobless
+ * fetch so large repositories stay small.
  */
-export const fetchBranches = (repo: GitRepo, names: ReadonlyArray<string>) =>
+export const fetchBranches = (
+  repo: GitRepo,
+  names: ReadonlyArray<string>,
+  options?: { readonly partial?: boolean },
+) =>
   Effect.gen(function* () {
     const unique = [...new Set(names)]
     const heads = new Map<string, string | undefined>()
     if (unique.length === 0) return heads
+    const filter = options?.partial === true ? ["--filter=blob:none"] : []
     const result = yield* remoteGit(repo, [
       "fetch",
+      ...filter,
       "--no-tags",
       "--quiet",
       "origin",
@@ -237,9 +244,61 @@ export const fetchBranches = (repo: GitRepo, names: ReadonlyArray<string>) =>
     return heads
   })
 
+/** A branch advertised by a remote, with its commit id. */
+export interface RemoteHead {
+  readonly name: string
+  readonly sha: string
+}
+
+/**
+ * Lists every branch head advertised by `origin` without downloading objects, using the
+ * credential-carrying environment when there is one.
+ */
+export const listRemoteHeads = (repo: GitRepo) =>
+  remoteGit(repo, ["ls-remote", "--heads", "origin"]).pipe(
+    Effect.flatMap((result) => {
+      if (result.code !== 0)
+        return Effect.fail(
+          new GitError({
+            detail: `git ls-remote failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+          }),
+        )
+      const heads: RemoteHead[] = []
+      for (const line of result.stdout.split("\n")) {
+        const [, sha, name] = /^([0-9a-f]{40})\trefs\/heads\/(.+)$/.exec(line) ?? []
+        if (sha !== undefined && name !== undefined) heads.push({ name, sha })
+      }
+      return Effect.succeed(heads)
+    }),
+  )
+
+/**
+ * Fetches `refspecs` from `remote` without credentials, even when the clone carries `auth` for
+ * `origin`. With `partial`, asks the remote for a blobless fetch so large repositories stay small.
+ */
+export const fetchRemoteRefs = (
+  repo: GitRepo,
+  remote: string,
+  refspecs: ReadonlyArray<string>,
+  options?: { readonly partial?: boolean },
+) =>
+  gitOut(repo, [
+    "fetch",
+    ...(options?.partial === true ? ["--filter=blob:none"] : []),
+    "--no-tags",
+    "--quiet",
+    remote,
+    ...refspecs,
+  ]).pipe(Effect.asVoid)
+
 /** The outcome of a merge attempt, computed from the commits alone. */
 export type MergeResult =
   | { readonly _tag: "Merged"; readonly commit: string }
+  | { readonly _tag: "Conflict"; readonly files: ReadonlyArray<string> }
+
+/** The outcome of computing a merged tree without creating a commit. */
+export type MergeTreeResult =
+  | { readonly _tag: "Merged"; readonly tree: string }
   | { readonly _tag: "Conflict"; readonly files: ReadonlyArray<string> }
 
 /**
@@ -248,6 +307,35 @@ export type MergeResult =
  */
 const ownPath = (path: string, ours: string, theirs: string) =>
   path.replace(new RegExp(`~(?:${ours}|${theirs})(?:_\\d+)?$`), "")
+
+/**
+ * Computes the three-way merge tree of `theirs` onto `ours` relative to an explicit `base` tree or
+ * commit, without a work tree or a commit. A conflict names the conflicting paths.
+ */
+export const mergeWithBase = (repo: GitRepo, base: string, ours: string, theirs: string) =>
+  Effect.gen(function* () {
+    const result = yield* git(repo, [
+      "merge-tree",
+      "--write-tree",
+      "--name-only",
+      "--no-messages",
+      "-z",
+      `--merge-base=${base}`,
+      ours,
+      theirs,
+    ])
+    const [tree, ...rest] = result.stdout.split("\0")
+    if (result.code === 1) {
+      const paths = rest.filter((file) => file !== "")
+      const files = [...new Set(paths.map((path) => ownPath(path, ours, theirs)))]
+      if (files.length > 0) return { _tag: "Conflict", files } as const satisfies MergeTreeResult
+    }
+    if (result.code !== 0 || tree === undefined || !fullSha.test(tree))
+      return yield* new GitError({
+        detail: `git merge-tree failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+      })
+    return { _tag: "Merged", tree } as const satisfies MergeTreeResult
+  })
 
 /**
  * Merges `theirs` into `ours` with a merge commit whose parents are `ours` then `theirs`, without a
@@ -547,6 +635,92 @@ export const mergeOurs = (repo: GitRepo, ours: string, theirs: string, message: 
     return yield* commitTree(repo, tree, ours, theirs, message)
   })
 
+/**
+ * The tree of `commit` without the files matching `patterns`, evaluated in order in the syntax of
+ * `Bun.Glob` where a leading `!` keeps matching files again. Runs in a temporary index so no work
+ * tree is checked out.
+ */
+export const treeWithout = (repo: GitRepo, commit: string, patterns: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    if (patterns.length === 0) return yield* treeOf(repo, commit)
+    const rules = patterns.map((pattern) => {
+      const negate = pattern.startsWith("!")
+      return { negate, glob: new Bun.Glob(negate ? pattern.slice(1) : pattern) }
+    })
+    const output = yield* gitOut(repo, ["ls-tree", "-r", "-z", "--name-only", commit])
+    const excluded = output.split("\0").filter((path) => {
+      if (path === "") return false
+      let drop = false
+      for (const rule of rules) if (rule.glob.match(path)) drop = !rule.negate
+      return drop
+    })
+    if (excluded.length === 0) return yield* treeOf(repo, commit)
+    const index = withIndex(repo, "update-fork-prune-index")
+    yield* gitOut(index, ["read-tree", commit])
+    const removed = yield* Effect.tryPromise({
+      try: async (): Promise<GitResult> => {
+        const stdin = Buffer.from(excluded.map((path) => `${path}\0`).join(""))
+        const result =
+          await $`git -C ${index.dir} update-index -z --force-remove --stdin < ${stdin}`
+            .env({ ...inherited(), ...index.env })
+            .quiet()
+            .nothrow()
+        return {
+          code: result.exitCode,
+          stdout: result.stdout.toString(),
+          stderr: result.stderr.toString(),
+        }
+      },
+      catch: () => new GitError({ detail: "Cannot run git update-index" }),
+    })
+    if (removed.code !== 0)
+      return yield* new GitError({
+        detail: `git update-index failed (${removed.code}): ${removed.stderr.trim().slice(-400)}`,
+      })
+    return yield* gitOut(index, ["write-tree"])
+  })
+
+/** Optional author and committer fields overriding the clone's identity for one commit. */
+export interface CommitMeta {
+  readonly authorName?: string
+  readonly authorEmail?: string
+  readonly authorDate?: string
+  readonly committerDate?: string
+}
+
+/**
+ * Records a commit object for `tree` with the given `parents`, `message` and optional author and
+ * committer metadata, without moving any branch or touching a work tree.
+ */
+export const commitTreeWith = (
+  repo: GitRepo,
+  tree: string,
+  parents: ReadonlyArray<string>,
+  message: string,
+  meta?: CommitMeta,
+) => {
+  const override: Record<string, string> = {}
+  if (meta?.authorName !== undefined) override["GIT_AUTHOR_NAME"] = meta.authorName
+  if (meta?.authorEmail !== undefined) override["GIT_AUTHOR_EMAIL"] = meta.authorEmail
+  if (meta?.authorDate !== undefined) override["GIT_AUTHOR_DATE"] = meta.authorDate
+  if (meta?.committerDate !== undefined) override["GIT_COMMITTER_DATE"] = meta.committerDate
+  const args = ["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-m", message]
+  return run(repo.dir, { ...repo.env, ...override }, args).pipe(
+    Effect.flatMap((result) => {
+      if (result.code !== 0)
+        return Effect.fail(
+          new GitError({
+            detail: `git commit-tree failed (${result.code}): ${`${result.stderr}${result.stdout}`.trim().slice(-400)}`,
+          }),
+        )
+      const sha = result.stdout.trim()
+      return fullSha.test(sha)
+        ? Effect.succeed(sha)
+        : Effect.fail(new GitError({ detail: "git commit-tree printed no commit id" }))
+    }),
+  )
+}
+
 const commitTree = (repo: GitRepo, tree: string, first: string, second: string, message: string) =>
   gitOut(repo, ["commit-tree", tree, "-p", first, "-p", second, "-m", message]).pipe(
     Effect.flatMap((sha) =>
@@ -562,6 +736,38 @@ export type PushResult =
   | { readonly _tag: "Raced"; readonly detail: string }
   | { readonly _tag: "Protected"; readonly detail: string }
   | { readonly _tag: "Refused"; readonly detail: string }
+
+const classifyPush = (result: GitResult): PushResult => {
+  if (result.code === 0) return { _tag: "Pushed" } as const
+  // Classify on the whole output: the reason is not always in its last lines.
+  const output = `${result.stderr}\n${result.stdout}`.trim()
+  // One line, so no output of the remote can start a workflow command in the log.
+  const detail = output.slice(-400).replace(/\s+/g, " ")
+  if (
+    /non-fast-forward|fetch first|stale info|already exists|cannot lock ref|failed to update ref|but expected/i.test(
+      output,
+    )
+  )
+    return { _tag: "Raced", detail } as const
+  if (/GH006|GH013|protected branch|repository rule violations/i.test(output))
+    return { _tag: "Protected", detail } as const
+  return { _tag: "Refused", detail } as const
+}
+
+/**
+ * Creates `refs/heads/<branch>` at `commit` only while no such branch exists on `origin`: the empty
+ * lease makes the server refuse if another run created the branch first, so nothing is ever
+ * overwritten.
+ */
+export const createBranch = (repo: GitRepo, commit: string, branch: string) =>
+  remoteGit(repo, [
+    "push",
+    "--quiet",
+    "--porcelain",
+    `--force-with-lease=refs/heads/${branch}:`,
+    "origin",
+    `${commit}:refs/heads/${branch}`,
+  ]).pipe(Effect.map(classifyPush))
 
 /**
  * Pushes `commit` to `refs/heads/<branch>` only while the branch is exactly `expected`, the commit
@@ -585,18 +791,5 @@ export const push = (repo: GitRepo, commit: string, branch: string, expected: st
       "origin",
       `${commit}:refs/heads/${branch}`,
     ])
-    if (result.code === 0) return { _tag: "Pushed" } as const
-    // Classify on the whole output: the reason is not always in its last lines.
-    const output = `${result.stderr}\n${result.stdout}`.trim()
-    // One line, so no output of the remote can start a workflow command in the log.
-    const detail = output.slice(-400).replace(/\s+/g, " ")
-    if (
-      /non-fast-forward|fetch first|stale info|already exists|cannot lock ref|failed to update ref|but expected/i.test(
-        output,
-      )
-    )
-      return { _tag: "Raced", detail } as const
-    if (/GH006|GH013|protected branch|repository rule violations/i.test(output))
-      return { _tag: "Protected", detail } as const
-    return { _tag: "Refused", detail } as const
+    return classifyPush(result)
   })

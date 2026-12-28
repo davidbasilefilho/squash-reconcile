@@ -59,6 +59,21 @@ const actions: ReadonlyArray<[string, Record<string, string>]> = [
       CHECK_VERSION_IGNORE: "version-ignore",
     },
   ],
+  [
+    "update-fork",
+    {
+      UPDATE_FORK_TOKEN: "token",
+      UPDATE_FORK_MODE: "mode",
+      UPDATE_FORK_UPSTREAM: "upstream",
+      UPDATE_FORK_FOLLOW: "follow",
+      UPDATE_FORK_PATCHES: "patches",
+      UPDATE_FORK_CANDIDATE: "candidate",
+      UPDATE_FORK_TARGET: "target",
+      UPDATE_FORK_LEAVE_OUT: "leave-out",
+      UPDATE_FORK_ALLOW_LEFT_OUT: "allow-left-out",
+      UPDATE_FORK_COMMIT: "commit",
+    },
+  ],
 ]
 
 describe.each(actions)("%s", (name, variables) => {
