@@ -139,7 +139,7 @@ export interface RuleDiff {
   readonly gained: ReadonlyArray<RuleSpec>
   readonly lost: ReadonlyArray<RuleSpec>
   readonly changed: ReadonlyArray<FieldDiff>
-  /** Rule parameters GitHub has and the files do not name. */
+  /** What GitHub has in the rules and conditions and the files do not name. */
   readonly unnamed: ReadonlyArray<Leaf>
 }
 
@@ -479,6 +479,38 @@ const projectOnto = (template: unknown, actual: unknown): unknown => {
   return canonicalize(actual)
 }
 
+/**
+ * Lists every value of `actual` that `template` does not name, at any depth. GitHub replaces rules
+ * and conditions whole, so an update would lose these. An item of a list is named by the part of it
+ * that the files have. An empty list and `null` hold nothing to lose.
+ */
+const unnamedIn = (path: string, template: unknown, actual: unknown, out: Leaf[]) => {
+  if (isRecord(template) && isRecord(actual)) {
+    for (const key of Object.keys(actual).sort(compareText)) {
+      const value = actual[key]
+      if (key in template) unnamedIn(`${path}.${key}`, template[key], value, out)
+      else if (
+        value !== undefined &&
+        value !== null &&
+        !(Array.isArray(value) && value.length === 0)
+      )
+        out.push({ path: `${path}.${key}`, value })
+    }
+    return
+  }
+  if (
+    Array.isArray(template) &&
+    Array.isArray(actual) &&
+    template.length > 0 &&
+    template.every(isRecord)
+  ) {
+    const shape: Record<string, unknown> = {}
+    for (const item of template) mergeShape(shape, item)
+    for (const item of actual)
+      unnamedIn(`${path}[${canonicalJson(projectOnto(shape, item))}]`, shape, item, out)
+  }
+}
+
 /** Compares two bypass actor lists without caring about order or GitHub-added keys. */
 export const bypassActorsEqual = (
   wanted: ReadonlyArray<JsonObject>,
@@ -560,13 +592,8 @@ const compareRules = (
     })
     projectedActual.push(...actualProjected)
     // A rule is written whole, so what only GitHub has would be lost without a word.
-    const named = new Set(wantedGroup.flatMap((rule) => Object.keys(rule.parameters ?? {})))
-    for (const rule of actualGroup) {
-      for (const [key, value] of Object.entries(rule.parameters ?? {})) {
-        if (named.has(key) || (Array.isArray(value) && value.length === 0)) continue
-        unnamed.push({ path: `${type}.${key}`, value })
-      }
-    }
+    for (const rule of actualGroup)
+      unnamedIn(type, wantedTemplate["parameters"] ?? {}, rule.parameters ?? {}, unnamed)
     if (canonicalJson(wantedShapes) !== canonicalJson(actualProjected)) {
       if (wantedGroup.length === 1 && actualProjected.length === 1) {
         const wantedParams = wantedGroup[0]?.parameters ?? {}
@@ -690,6 +717,9 @@ export const planSettings = (
       actualVisible["conditions"] = projected
       diffProjected("conditions", spec.conditions, projected, fieldDiffs)
     }
+    const unnamedConditions: Leaf[] = []
+    unnamedIn("conditions", spec.conditions, existing.conditions, unnamedConditions)
+    if (unnamedConditions.length > 0) actualVisible["unnamed_conditions"] = unnamedConditions
 
     let ruleDiff: RuleDiff = { gained: [], lost: [], changed: [], unnamed: [] }
     if (spec.rules !== undefined) {
@@ -709,7 +739,7 @@ export const planSettings = (
       kind: hasChanges ? "update" : "unchanged",
       existingId: existing.id,
       fieldDiffs,
-      ruleDiff,
+      ruleDiff: { ...ruleDiff, unnamed: [...unnamedConditions, ...ruleDiff.unnamed] },
       hasWantedBypass,
       wantedBypass,
       spec,
