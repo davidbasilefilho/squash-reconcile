@@ -21,6 +21,7 @@ import {
   readInputs,
   reconcileIntegration,
   reconcileIntegrationIntoPulls,
+  withClone,
   writeStepOutput,
 } from "./reconcile.ts"
 
@@ -485,11 +486,18 @@ describe("build and push phases", () => {
       'printf "\\x00\\xff\\xfe\\x09" > dist/data.bin',
     ].join("\n")
 
+    // Each phase is a job of its own, so it starts from an empty clone.
     await succeeds(
-      buildGenerated({ dir: box.runner, env }, target, buildCommand, artifactDir, localBuild),
+      withClone({ env }, box.root, box.remote, (repo) =>
+        buildGenerated(repo, target, buildCommand, artifactDir, localBuild),
+      ),
     )
 
-    const outcomes = await succeeds(applyRebuilds(contextFor(box, api), rebuilds, box.buildRoot))
+    const outcomes = await succeeds(
+      withClone({ env }, box.root, box.remote, (repo) =>
+        applyRebuilds({ ...contextFor(box, api), repo }, rebuilds, box.buildRoot),
+      ),
+    )
 
     expect(outcomes.map((o) => o.result)).toEqual(["rebuilt"])
     const after = await remoteSha(box, "feat-587")
