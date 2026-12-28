@@ -5,6 +5,7 @@ import { Glob } from "bun"
 import { Console, Data, Effect } from "effect"
 
 import {
+  hideInLog,
   isPlainBranch,
   readFlag,
   readRepository,
@@ -421,7 +422,7 @@ const writeOutputs = (file: string, outcome: Outcome) =>
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
+    yield* hideInLog(env, inputs.token)
     const outcome = yield* release(makeClient(inputs), inputs)
     const output = env["GITHUB_OUTPUT"] ?? ""
     if (output !== "") yield* writeOutputs(output, outcome)

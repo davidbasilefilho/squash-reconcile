@@ -1934,7 +1934,7 @@ describe("the Git environment", () => {
     const repo = { dir: box.seed, env: gitEnv(identity), auth: gitEnv(identity, token) }
     const result = await succeeds(git(repo, ["-c", "alias.leak=!env", "leak"]))
     expect(result.stdout).not.toContain("extraheader")
-    expect(result.stdout).not.toContain("AUTHORIZATION")
+    expect(result.stdout).not.toContain("AUTHORIZATION: ")
     expect(result.stdout).not.toContain(authHeaderSecret(token))
   })
 

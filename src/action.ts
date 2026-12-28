@@ -43,6 +43,18 @@ export const readToken = (value: string | undefined, whenEmpty: string) => {
       )
 }
 
+/**
+ * Asks GitHub to hide each of `secrets` in the log of the run. Outside GitHub Actions nothing reads
+ * that request, and printing it would only show the secret, so a local run prints nothing.
+ */
+export const hideInLog = (
+  env: Readonly<Record<string, string | undefined>>,
+  ...secrets: ReadonlyArray<string>
+) =>
+  env["GITHUB_ACTIONS"] === "true"
+    ? Effect.forEach(secrets, (secret) => Console.log(`::add-mask::${secret}`), { discard: true })
+    : Effect.void
+
 const repositoryName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 
 /** The repository of the run, `owner/name`, which has to be on github.com. */

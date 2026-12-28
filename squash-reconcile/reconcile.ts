@@ -5,7 +5,14 @@ import { dirname, isAbsolute, join } from "node:path"
 import { $ } from "bun"
 import { Console, Effect, Option } from "effect"
 
-import { isPlainBranch, readFlag, readRepository, readToken, Usage } from "../src/action.ts"
+import {
+  hideInLog,
+  isPlainBranch,
+  readFlag,
+  readRepository,
+  readToken,
+  Usage,
+} from "../src/action.ts"
 import {
   authHeaderSecret,
   botIdentity,
@@ -975,8 +982,7 @@ export const writeStepOutput = (file: string, name: string, value: string) =>
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
-    yield* Console.log(`::add-mask::${authHeaderSecret(inputs.token)}`)
+    yield* hideInLog(env, inputs.token, authHeaderSecret(inputs.token))
     const originUrl = `https://github.com/${inputs.repository}.git`
     const access = gitAccess(inputs.token)
     const output = env["GITHUB_OUTPUT"] ?? ""

@@ -1,6 +1,7 @@
 import { Console, Effect, Schema } from "effect"
 
 import {
+  hideInLog,
   isPlainBranch,
   readFlag,
   readRepository,
@@ -413,7 +414,7 @@ export const findProblems = (
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
+    yield* hideInLog(env, inputs.token)
     const event = yield* readEvent(inputs.eventPath)
     const problems = yield* findProblems(makeClient(inputs), inputs.rules, event, inputs.merged)
     if (problems.length > 0) return yield* reportErrors(problems)
