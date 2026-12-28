@@ -11,13 +11,13 @@ import {
   Usage,
 } from "../src/action.ts"
 import { type ApiError, type GitHubClient, makeClient, open, orAbsent } from "../src/github.ts"
+import { inlineCode } from "../src/markdown.ts"
 import {
   type ActualRuleset,
   bypassActorsEqual,
   type DesiredSettings,
   type FileRef,
   formatPlanSummary,
-  inlineCode,
   type JsonObject,
   mergeSettingsFile,
   parseFileRefs,

@@ -1,6 +1,7 @@
 import { Data, Effect, Schema } from "effect"
 
 import { Usage } from "../src/action.ts"
+import { inlineCode } from "../src/markdown.ts"
 
 /** A settings file cannot be parsed or breaks the rules of GitHub's settings schema. */
 export class SettingsError extends Data.TaggedError("SettingsError")<{ readonly detail: string }> {
@@ -736,18 +737,6 @@ export const planSettings = (
     visibleChanges,
     digest,
   }
-}
-
-/**
- * Renders untrusted text as a Markdown inline code span that cannot introduce a new line or break
- * out of its span with backticks.
- */
-export const inlineCode = (value: string): string => {
-  const clean = value.replace(/[\r\n\t\p{Cc}]+/gu, " ")
-  const longest = Math.max(0, ...(clean.match(/`+/g) ?? []).map((run) => run.length))
-  const fence = "`".repeat(longest + 1)
-  const pad = clean.startsWith("`") || clean.endsWith("`") ? " " : ""
-  return `${fence}${pad}${clean}${pad}${fence}`
 }
 
 const formatSettingValue = (value: unknown): string => {

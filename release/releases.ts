@@ -8,23 +8,14 @@ const TagObject = open({ object: Target })
 const Commit = open({ committer: open({ date: Schema.String }) })
 const Notes = open({ body: Schema.String })
 const Asset = open({ name: Schema.String, state: Schema.String })
-const CommitCountResponse = open({
-  data: Schema.optionalKey(
-    Schema.NullOr(
-      open({
-        repository: Schema.NullOr(
-          open({
-            object: Schema.NullOr(
-              open({
-                history: Schema.optionalKey(open({ totalCount: Schema.Int })),
-              }),
-            ),
-          }),
-        ),
-      }),
-    ),
+const CommitCount = Schema.Struct({
+  repository: Schema.NullOr(
+    open({
+      object: Schema.NullOr(
+        open({ history: Schema.optionalKey(open({ totalCount: Schema.Int })) }),
+      ),
+    }),
   ),
-  errors: Schema.optionalKey(Schema.Array(open({ message: Schema.String }))),
 })
 
 const ReleaseSchema = open({
@@ -61,8 +52,11 @@ export interface ReleaseFields {
 
 const tagPath = "refs/tags/"
 
+const commitCountQuery =
+  "query($owner: String!, $name: String!, $oid: GitObjectID!) { repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit { history(first: 0) { totalCount } } } } }"
+
 /** The requests about tags and releases, over the REST API. */
-export const makeReleases = (client: GitHubClient) => ({
+export const makeReleases = (client: GitHubClient, repository: string) => ({
   /** Every tag that starts with `prefix`. GitHub answers with all of them at once. */
   tags: (prefix: string) =>
     client
@@ -113,6 +107,19 @@ export const makeReleases = (client: GitHubClient) => ({
   /** Replaces the fields of a release. */
   update: (id: number, fields: ReleaseFields) =>
     client.write(ReleaseSchema, "PATCH", `/releases/${id}`, fields),
+  /**
+   * The count of commits reachable from a commit, in one request. GitHub offers no first-parent
+   * count without walking every commit.
+   */
+  commitCount: (sha: string) =>
+    Effect.gen(function* () {
+      const [owner = "", name = ""] = repository.split("/")
+      const answer = yield* client.graphql(CommitCount, commitCountQuery, { owner, name, oid: sha })
+      const count = answer.repository?.object?.history?.totalCount
+      if (count === undefined || count < 1)
+        return yield* new ApiError({ detail: `GitHub gave no commit count for the commit ${sha}` })
+      return count
+    }),
   /** Adds a file to a release. */
   upload: (id: number, name: string, file: Blob) =>
     client.upload(Asset, `/releases/${id}/assets?name=${encodeURIComponent(name)}`, file),
@@ -120,52 +127,3 @@ export const makeReleases = (client: GitHubClient) => ({
 
 /** The requests about tags and releases. */
 export type Releases = ReturnType<typeof makeReleases>
-
-const commitCountQuery =
-  "query($owner: String!, $name: String!, $oid: GitObjectID!) { repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit { history(first: 0) { totalCount } } } } }"
-
-/**
- * The count of commits reachable from `sha` via GitHub's GraphQL API, without walking history page
- * by page. GitHub offers no first-parent count without walking every commit.
- */
-export const commitCount = (repository: string, token: string, sha: string) =>
-  Effect.gen(function* () {
-    const [owner = "", name = ""] = repository.split("/")
-    const answer = yield* Effect.tryPromise({
-      try: async () => {
-        const response = await fetch("https://api.github.com/graphql", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ query: commitCountQuery, variables: { owner, name, oid: sha } }),
-          cache: "no-store",
-          redirect: "error",
-          signal: AbortSignal.timeout(20000),
-        })
-        return { status: response.status, text: await response.text() }
-      },
-      catch: () => new ApiError({ detail: "POST /graphql could not reach GitHub" }),
-    })
-    if (answer.status < 200 || answer.status >= 300)
-      return yield* new ApiError({
-        detail: `POST /graphql failed: ${answer.text.slice(0, 300)}`,
-        status: answer.status,
-      })
-    const decoded = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(CommitCountResponse), {
-      onExcessProperty: "error",
-    })(answer.text).pipe(
-      Effect.mapError(
-        () => new ApiError({ detail: "GitHub answered POST /graphql with unexpected data" }),
-      ),
-    )
-    const firstError = decoded.errors?.[0]?.message
-    if (firstError !== undefined)
-      return yield* new ApiError({ detail: `POST /graphql failed: ${firstError.slice(0, 300)}` })
-    const count = decoded.data?.repository?.object?.history?.totalCount
-    if (count === undefined || count < 1)
-      return yield* new ApiError({ detail: `GitHub gave no commit count for the commit ${sha}` })
-    return count
-  })
