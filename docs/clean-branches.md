@@ -70,9 +70,9 @@ The action leaves these branches alone without listing them:
 - Branches protected by branch protection or by an active ruleset.
 - Branches that match any glob pattern in `keep`.
 
-Protect every branch that lives on after a merge, such as `dev`, or name it in `keep`. Otherwise it looks like finished work once its last commit was merged into the default branch.
-
 - Branches that are the head (in this repository) or the base of an open pull request.
+
+Protect every branch that lives on after a merge, such as `dev`, or name it in `keep`. Otherwise it looks like finished work once its last commit was merged into the default branch.
 
 Every other branch goes into one of two lists in the run summary:
 
