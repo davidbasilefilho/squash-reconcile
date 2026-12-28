@@ -29,6 +29,15 @@ inputs:
   name:
     description: What the title of the release has before the version. Empty means the repository's name.
     default: ""
+  title:
+    description: >-
+      A template for the title of the release. Allowed fields: `{name}`, `{version}` and `{tag}`.
+    default: "{name} {version}"
+  prerelease-format:
+    description: >-
+      A template for what follows the plain version of a pre-release after `-`. Allowed fields:
+      `{date}`, `{time}`, `{sha}` and `{number}`. Must include `{sha}` or `{number}`.
+    default: dev.{date}.{time}.g{sha}
   files:
     description: >-
       The files the release holds, one path or glob per line, from the workspace. The release is
@@ -76,6 +85,8 @@ runs:
         RELEASE_PRERELEASE: ${{ inputs.prerelease }}
         RELEASE_TAG_PREFIX: ${{ inputs.tag-prefix }}
         RELEASE_NAME: ${{ inputs.name }}
+        RELEASE_TITLE: ${{ inputs.title }}
+        RELEASE_PRERELEASE_FORMAT: ${{ inputs.prerelease-format }}
         RELEASE_FILES: ${{ inputs.files }}
         RELEASE_NOTES: ${{ inputs.notes }}
       run: bun --no-env-file release/main.ts

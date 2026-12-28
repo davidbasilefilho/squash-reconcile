@@ -13,6 +13,8 @@ export class VersionError extends Data.TaggedError("VersionError")<{ readonly de
 
 const number = "(?:0|[1-9][0-9]{0,8})"
 const plain = new RegExp(`^${number}\\.${number}\\.${number}$`)
+const patternPart = `(?:\\*|${number})`
+const versionPattern = new RegExp(`^${patternPart}\\.${patternPart}\\.${patternPart}$`)
 const version = new RegExp(
   `^${number}\\.${number}\\.${number}(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`,
 )
@@ -22,6 +24,27 @@ export const isVersion = (text: string): boolean => text.length <= 100 && versio
 
 /** Whether `text` is a version of three numbers and nothing else, such as `1.2.3`. */
 export const isPlainVersion = (text: string): boolean => plain.test(text)
+
+/**
+ * Checks the `version-pattern` input: three dot-separated parts, each a number or `*`, such as
+ * `0.*.*`.
+ */
+export const readVersionPattern = (value: string) =>
+  versionPattern.test(value)
+    ? Effect.succeed(value)
+    : Effect.fail(
+        new Usage({
+          detail: `version-pattern must be three parts of a number or *, such as 0.*.*, not ${JSON.stringify(value)}`,
+        }),
+      )
+
+/** Whether the plain version `text` matches a checked `pattern` such as `0.*.*`. */
+export const matchesVersionPattern = (text: string, pattern: string): boolean => {
+  if (!isPlainVersion(text)) return false
+  const parts = text.split(".")
+  const expected = pattern.split(".")
+  return expected.every((part, index) => part === "*" || part === parts[index])
+}
 
 const JsonManifest = Schema.fromJsonString(open({ version: Schema.String }))
 
