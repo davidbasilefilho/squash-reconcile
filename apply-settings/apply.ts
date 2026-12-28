@@ -3,6 +3,7 @@ import { appendFile } from "node:fs/promises"
 import { Console, Data, Effect, Schema } from "effect"
 
 import {
+  hideInLog,
   isPlainBranch,
   readFlag,
   readRepository,
@@ -568,7 +569,7 @@ export const applySettings = (client: GitHubClient, inputs: Inputs, summaryFile?
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
+    yield* hideInLog(env, inputs.token)
     const outcome = yield* applySettings(makeClient(inputs), inputs, env["GITHUB_STEP_SUMMARY"])
     const output = env["GITHUB_OUTPUT"] ?? ""
     if (output !== "") yield* writeOutputs(output, outcome)

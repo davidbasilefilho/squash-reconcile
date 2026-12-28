@@ -3,6 +3,7 @@ import { appendFile } from "node:fs/promises"
 import { Console, Data, Effect, Schema } from "effect"
 
 import {
+  hideInLog,
   isPlainBranch,
   readFlag,
   readRepository,
@@ -930,6 +931,6 @@ export const cleanBranches = (client: GitHubClient, inputs: Inputs, summaryFile?
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
+    yield* hideInLog(env, inputs.token)
     yield* cleanBranches(makeClient(inputs), inputs, env["GITHUB_STEP_SUMMARY"])
   }).pipe(Effect.catch((error: Failure) => reportErrors([`${error._tag}: ${error.message}`])))
