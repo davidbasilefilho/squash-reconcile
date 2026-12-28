@@ -435,8 +435,12 @@ const runSandboxedBuild: BuildRunner = ({ workDir, homeDir, sandboxDir, command,
 
 const ensureTargetCommits = (repo: GitRepo, target: RebuildTarget) =>
   Effect.gen(function* () {
+    // Git resolves a full id without looking for its object, so ask for the commit itself.
     const haveBoth = () =>
-      Effect.all([resolve(repo, target.baseSha), resolve(repo, target.headSha)]).pipe(
+      Effect.all([
+        resolve(repo, `${target.baseSha}^{commit}`),
+        resolve(repo, `${target.headSha}^{commit}`),
+      ]).pipe(
         Effect.as(true),
         Effect.catch(() => Effect.succeed(false)),
       )

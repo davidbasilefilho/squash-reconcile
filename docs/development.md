@@ -113,6 +113,10 @@ Both use this repository's own [`release`](release.md) action, and publish only 
 
 This repository uses `squash-reconcile` to keep `main` and `dev` together (`.github/workflows/reconcile.yml`). Until the [setup](setup.md) is done here, a run on `dev` only warns and a run on `main` fails.
 
+## Settings
+
+The merge settings and the rulesets of this repository are in `.github/settings.json`, and [`apply-settings`](apply-settings.md) applies them (`.github/workflows/settings.yml`). A run on `main` shows what differs, and changes it only after the owner approves the run in the `settings` environment. Change the file, not the settings on GitHub.
+
 ## Dependencies
 
 `package.json` and `mise.toml` name the oldest version accepted, and `bun.lock` and `mise.lock` record the exact ones. To update them, run `bun update` and `mise upgrade && mise lock`, then `mise run verify`. Bun installs nothing that was published less than a day ago (`bunfig.toml`).
