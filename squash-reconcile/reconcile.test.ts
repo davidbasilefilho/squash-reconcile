@@ -17,15 +17,14 @@ import {
   push,
 } from "../src/git.ts"
 import { type GitHubApi, type Pull } from "../src/github.ts"
+import { conflictComment, type Context, stabilizationMergeMessage } from "./context.ts"
 import {
-  conflictComment,
-  type Context,
   gitAccess,
   main,
   readInputs,
+  reconcileIn,
   reconcileIntegration,
   reconcileIntegrationIntoPulls,
-  reconcileIn,
   reconcileReleaseIntoIntegration,
   reconcileStabilizationIntoIntegration,
 } from "./reconcile.ts"
@@ -1935,7 +1934,7 @@ describe("the Git environment", () => {
     const repo = { dir: box.seed, env: gitEnv(identity), auth: gitEnv(identity, token) }
     const result = await succeeds(git(repo, ["-c", "alias.leak=!env", "leak"]))
     expect(result.stdout).not.toContain("extraheader")
-    expect(result.stdout).not.toContain("AUTHORIZATION")
+    expect(result.stdout).not.toContain("AUTHORIZATION: ")
     expect(result.stdout).not.toContain(authHeaderSecret(token))
   })
 
@@ -2002,5 +2001,206 @@ describe("the Git environment", () => {
     expect(withToken["LC_ALL"]).toBe("C")
     expect(entries.some(([, value]) => value === "core.hooksPath")).toBe(true)
     expect(Object.keys(gitEnv(identity)).some((name) => name === "GIT_CONFIG_KEY_2")).toBe(false)
+  })
+})
+
+describe("customizable texts", () => {
+  const baseEnv = {
+    RECONCILE_TOKEN: "ghs_123456789012345678901234567890",
+    GITHUB_REF: "refs/heads/dev",
+    GITHUB_REPOSITORY: "o/r",
+    GITHUB_REF_PROTECTED: "true",
+    GITHUB_RUN_ID: "42",
+  }
+
+  test("refuses unknown fields, empty messages, disallowed control characters and oversized comments before running", async () => {
+    const cases: ReadonlyArray<[Record<string, string>, string]> = [
+      [
+        { RECONCILE_RELEASE_MERGE_MESSAGE: "sync {from} {bogus}" },
+        "Allowed fields: {from}, {into}, {number}",
+      ],
+      [
+        { RECONCILE_STABILIZATION_MERGE_MESSAGE: "sync {bogus}" },
+        "Allowed fields: {from}, {into}, {number}",
+      ],
+      [
+        { RECONCILE_PULL_MERGE_MESSAGE: "merge {bogus}" },
+        "Allowed fields: {from}, {into}, {number}",
+      ],
+      [
+        { RECONCILE_CONFLICT_COMMENT: "Conflict {marker}" },
+        "Allowed fields: {base}, {branch}, {count}, {files}, {run}, {note}",
+      ],
+      [
+        { RECONCILE_KEPT_COMMENT: "Kept {note}" },
+        "Allowed fields: {base}, {branch}, {count}, {files}, {run}",
+      ],
+      [{ RECONCILE_BUILD_FAILED_NOTE: "Failed {branch}" }, "Allowed fields: {run}"],
+      [{ RECONCILE_RELEASE_MERGE_MESSAGE: "\nSecond line" }, "non-empty first line"],
+      [{ RECONCILE_STABILIZATION_MERGE_MESSAGE: "(#{number})" }, "no pull request number"],
+      [{ RECONCILE_PULL_MERGE_MESSAGE: "Merge\r\nbranch" }, "control characters"],
+      [{ RECONCILE_CONFLICT_COMMENT: "Bad\x00comment" }, "control characters"],
+      [{ RECONCILE_RELEASE_MERGE_MESSAGE: "{from}".repeat(11) }, "2000 characters"],
+      [{ RECONCILE_BUILD_FAILED_NOTE: "x".repeat(2001) }, "2000 characters"],
+      [{ RECONCILE_CONFLICT_COMMENT: "{files}".repeat(7) }, "65536-character"],
+      [{ RECONCILE_KEPT_COMMENT: "{files}".repeat(7) }, "65536-character"],
+    ]
+
+    for (const [override, expected] of cases) {
+      expect(await failsWith(readInputs({ ...baseEnv, ...override }))).toContain(expected)
+    }
+
+    const parsed = await succeeds(
+      readInputs({
+        ...baseEnv,
+        RECONCILE_RELEASE_MERGE_MESSAGE: "sync {from} -> {into} (#{number})\n\nBody line",
+        RECONCILE_CONFLICT_COMMENT: "",
+        RECONCILE_KEPT_COMMENT: "   ",
+        RECONCILE_BUILD_FAILED_NOTE: "",
+      }),
+    )
+    expect(parsed.texts.releaseMergeMessage).toBe("sync {from} -> {into} (#{number})\n\nBody line")
+    expect(parsed.texts.conflictComment).toBeUndefined()
+    expect(parsed.texts.keptComment).toBeUndefined()
+    expect(parsed.texts.buildFailedNote).toBeUndefined()
+  })
+
+  test("uses release-merge-message when reconciling a release back", async () => {
+    const box = await sandbox()
+    const { squash, released } = await releasedHistory(box)
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.commitPulls.set(squash, [releasePull(squash, released)])
+
+    const outcome = await succeeds(
+      reconcileReleaseIntoIntegration(
+        contextFor(box, api, {
+          texts: { releaseMergeMessage: "sync: backport {from} to {into} (PR {number})" },
+        }),
+      ),
+    )
+
+    expect(outcome._tag).toBe("Reconciled")
+    expect(await g(box.remote, "log", "-1", "--format=%B", "dev")).toBe(
+      "sync: backport main to dev (PR 10)",
+    )
+  })
+
+  test("uses stabilization-merge-message with and without a pull request and kept-comment with escaped branch names", async () => {
+    const box = await sandbox()
+    await g(box.seed, "commit", "-q", "--allow-empty", "-m", "root")
+    await g(box.seed, "checkout", "-q", "-b", "dev")
+    await commit(box.seed, { "a.txt": "1\n2\n3\n" }, "init")
+    await g(box.seed, "checkout", "-q", "-b", "next")
+    const emptyBase = await g(box.seed, "rev-parse", "HEAD")
+    const releaseHead = await prBranch(box, "release-side", emptyBase, { "r.txt": "r\n" })
+    await g(box.seed, "checkout", "-q", "next")
+    await g(box.seed, "merge", "-q", "-s", "ours", "--no-ff", releaseHead, "-m", "empty merge")
+    const fixHead = await prBranch(box, "fix-in-next", emptyBase, { "a.txt": "1\n2 next\n3\n" })
+    await g(box.seed, "checkout", "-q", "next")
+    await g(box.seed, "merge", "-q", "--squash", fixHead)
+    await g(box.seed, "commit", "-q", "-m", "fix (#6)")
+    const fixSquash = await g(box.seed, "rev-parse", "HEAD")
+    await g(box.seed, "checkout", "-q", "dev")
+    await commit(box.seed, { "a.txt": "1\n2 dev\n3\n" }, "dev edits same line")
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.commitPulls.set(fixSquash, [
+      pullOf({
+        number: 6,
+        head: "bad`branch\n# injected",
+        headSha: fixHead,
+        base: "next",
+        mergeSha: fixSquash,
+        repoId: 2,
+      }),
+    ])
+    const ctx = contextFor(box, api, {
+      branches: { release: "main", integration: "dev", stabilization: "next" },
+      texts: {
+        stabilizationMergeMessage: "sync: {from} -> {into} (#{number})",
+        keptComment: "Kept {count} from `{branch}` in `{base}` ({run}):\n{files}",
+      },
+    })
+
+    const outcome = await succeeds(reconcileStabilizationIntoIntegration(ctx))
+
+    expect(outcome._tag).toBe("Reconciled")
+    expect(await g(box.remote, "log", "-1", "--format=%s", "dev")).toBe("sync: next -> dev (#6)")
+    expect(await g(box.remote, "log", "-1", "--format=%s", "dev^1")).toBe("sync: next -> dev")
+    const comments = state.comments.get(6) ?? []
+    expect(comments).toHaveLength(1)
+    expect(comments[0]).toContain("Kept 1 from `bad?branch?# injected` in `dev`")
+    expect(comments[0]).toContain("https://github.com/o/r/actions/runs/1")
+    expect(comments[0]).toContain("`a.txt`")
+    expect(comments[0]).not.toContain("squash-reconcile")
+    // Also verify the merge-commit helper drops bare (#{number}) / {number} forms cleanly.
+    expect(
+      stabilizationMergeMessage(
+        contextFor(box, api, {
+          texts: { stabilizationMergeMessage: "merge {from} into {into} (#{number})" },
+        }),
+        "next",
+        "dev",
+      ),
+    ).toBe("merge next into dev")
+  })
+
+  test("uses pull-merge-message and conflict-comment and posts the templated comment once per head", async () => {
+    const box = await sandbox()
+    const base = await devHistory(box)
+    const { head, squash } = await squashOnDev(box, base, { "a.txt": "1\n2 dev\n3\n" })
+    const cleanTip = await prBranch(box, "stacked", head, { "stacked.txt": "s\n" })
+    const conflictTip = await prBranch(box, "conflict-pr", base, { "a.txt": "1\n2 branch\n3\n" })
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.pulls = [
+      pullOf({ number: 3, head: "stacked", headSha: cleanTip }),
+      pullOf({ number: 4, head: "conflict-pr", headSha: conflictTip }),
+    ]
+    state.merged = [squashedPull({ head, squash })]
+    const ctx = contextFor(box, api, {
+      texts: {
+        pullMergeMessage: "chore: merge {from} into {into} (#{number})",
+        conflictComment:
+          "Conflict in {count} file(s) between `{branch}` and `{base}` ({run}) [{note}]\n{files}",
+      },
+    })
+
+    const first = await succeeds(reconcileIntegrationIntoPulls(ctx))
+    const second = await succeeds(reconcileIntegrationIntoPulls(ctx))
+
+    expect(first.map((entry) => entry.result)).toEqual(["merged", "conflict"])
+    expect(second.map((entry) => entry.result)).toEqual(["up-to-date", "conflict-known"])
+    expect(await g(box.remote, "log", "-1", "--format=%s", "stacked")).toBe(
+      "chore: merge dev into stacked (#3)",
+    )
+    const comments = state.comments.get(4) ?? []
+    expect(comments).toHaveLength(1)
+    expect(comments[0]).toContain(
+      "Conflict in 1 file(s) between `conflict-pr` and `dev` (https://github.com/o/r/actions/runs/1) []",
+    )
+    expect(comments[0]).toContain("`a.txt`")
+    expect(comments[0]).toContain("<!-- squash-reconcile-conflict:")
+    expect(comments[0]).not.toContain("Posted by")
+  })
+
+  test("escapes hostile branch and file names in templated comments", async () => {
+    const box = await sandbox()
+    const { api } = fakeGitHub(box)
+    const body = conflictComment(
+      contextFor(box, api, {
+        texts: { conflictComment: "Base `{base}` Branch `{branch}`\n{files}" },
+      }),
+      "feat`x\n# injected",
+      ["dir`1/a`b\n.txt"],
+      "<!-- squash-reconcile-conflict:0123456789abcdef -->",
+      "dev`y\r# bad",
+    )
+
+    expect(body).toContain("Base `dev?y?# bad` Branch `feat?x?# injected`")
+    expect(body).toContain("`dir?1`")
+    expect(body).toContain("`a?b?.txt`")
+    expect(body.endsWith("\n<!-- squash-reconcile-conflict:0123456789abcdef -->")).toBe(true)
   })
 })

@@ -91,7 +91,7 @@ The workflow splits the work into three jobs so untrusted code never shares a jo
 
 When `leave-out` excludes `.github/**`, the workflow's own `GITHUB_TOKEN` (with `permissions: contents: write`) is enough to push `candidate` and `target`.
 
-Keep two GitHub rules in mind:
+Keep three GitHub rules in mind:
 
 - **The workflow's own token cannot push workflow files.** If the composed branch keeps or changes any file under `.github/workflows/`, GitHub refuses the push unless you pass a token from a GitHub App (or a personal access token) with Contents write and Workflows write.
 - **The original's workflows run in your fork unless left out.** If you do not list `.github/**` (or at least `.github/workflows/**`) in `leave-out`, workflows copied from the original stay on your patched branches and can run on your fork's Actions tab.
@@ -144,14 +144,15 @@ The action refuses to run when `candidate` or `target` matches `patches`, when e
 
 ## When a run fails
 
-| The message says                 | What to do                                                                                                                                             |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Left out by a conflict           | Rebase the named patch branch onto the new version, or set `allow-left-out: true` if you want the other patches to keep updating                       |
-| Refusing to publish              | `candidate` moved after tests started, or `target` is not an ancestor of `commit`. Let the newer run finish, or inspect `target` for unexpected pushes |
-| cannot match patches             | Choose `candidate` and `target` names that do not match your `patches` pattern                                                                         |
-| cannot be the followed branch    | Choose `candidate` and `target` names that differ from `follow`                                                                                        |
-| refusing to allow a GitHub App   | A composed file touches `.github/workflows/**`. Add `.github/**` to `leave-out`, or pass a GitHub App token with Workflows write                       |
-| No published release ... matches | Check the glob after `release:` and make sure the original has at least one non-draft release whose tag fits                                           |
-| API rate limit exceeded          | GitHub limited API requests for this token. Wait and rerun, or schedule the workflow less often                                                        |
+| The message says                   | What to do                                                                                                                                             |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Left out by a conflict             | Rebase the named patch branch onto the new version, or set `allow-left-out: true` if you want the other patches to keep updating                       |
+| Refusing to publish                | `candidate` moved after tests started, or `target` is not an ancestor of `commit`. Let the newer run finish, or inspect `target` for unexpected pushes |
+| cannot match patches               | Choose `candidate` and `target` names that do not match your `patches` pattern                                                                         |
+| cannot be the followed branch      | Choose `candidate` and `target` names that differ from `follow`                                                                                        |
+| refusing to allow a GitHub App     | A composed file touches `.github/workflows/**`. Add `.github/**` to `leave-out`, or pass a GitHub App token with Workflows write                       |
+| No published release ... matches   | Check the glob after `release:` and make sure the original has at least one non-draft release whose tag fits                                           |
+| Could not resolve to a PullRequest | The number after `pull-suffix` in a branch name is no pull request of the original. Rename that branch, or leave `pull-suffix` empty                   |
+| API rate limit exceeded            | GitHub limited API requests for this token. Wait and rerun, or schedule the workflow less often                                                        |
 
 Only github.com is supported.

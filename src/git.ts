@@ -126,6 +126,27 @@ const run = (dir: string, env: Readonly<Record<string, string>>, args: ReadonlyA
     catch: () => new GitError({ detail: `Cannot run git ${args[0] ?? ""}` }),
   })
 
+/** Runs `git <args>` in the clone with `stdin` passed on standard input. */
+export const gitInput = (repo: GitRepo, args: ReadonlyArray<string>, stdin: string | Uint8Array) =>
+  Effect.tryPromise({
+    try: async (): Promise<GitResult> => {
+      const input = typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin
+      const child = Bun.spawn(["git", "-C", repo.dir, ...args], {
+        env: { ...inherited(), ...repo.env },
+        stdin: input,
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      return { code, stdout, stderr }
+    },
+    catch: () => new GitError({ detail: `Cannot run git ${args[0] ?? ""}` }),
+  })
+
 /** Runs `git <args>` and returns its trimmed output; a non-zero exit fails with the output's tail. */
 export const gitOut = (repo: GitRepo, args: ReadonlyArray<string>) =>
   git(repo, args).pipe(
@@ -571,12 +592,137 @@ export const textOf = (repo: GitRepo, commit: string, path: string) =>
     return yield* gitOut(repo, ["cat-file", "blob", file.object])
   })
 
+/** The raw bytes of a blob object, preserved without text decoding. */
+export const blobBytes = (repo: GitRepo, object: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const child = Bun.spawn(["git", "-C", repo.dir, "cat-file", "blob", object], {
+        env: { ...inherited(), ...repo.env },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [bytes, stderr, code] = await Promise.all([
+        new Response(child.stdout).bytes(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      if (code !== 0) throw new Error(stderr.trim().slice(-400) || `exit ${code}`)
+      return bytes
+    },
+    catch: (cause) =>
+      new GitError({
+        detail: `git cat-file failed for ${object}: ${cause instanceof Error ? cause.message : "unreadable blob"}`,
+      }),
+  })
+
+/** Stores `bytes` in the clone's object database as a blob and returns its object id. */
+export const hashObject = (repo: GitRepo, bytes: Uint8Array) =>
+  gitInput(repo, ["hash-object", "-w", "--stdin"], bytes).pipe(
+    Effect.flatMap((result) => {
+      const sha = result.stdout.trim()
+      if (result.code === 0 && fullSha.test(sha)) return Effect.succeed(sha)
+      return Effect.fail(
+        new GitError({
+          detail: `git hash-object failed (${result.code}): ${result.stderr.trim().slice(-400)}`,
+        }),
+      )
+    }),
+  )
+
+/** One path that changed between two trees or commits. */
+export interface TreeChange {
+  readonly status: string
+  readonly mode: string
+  readonly object: string
+  readonly path: string
+}
+
+/** The raw path changes between `from` and `to`, without rename detection. */
+export const diffTreeRaw = (repo: GitRepo, from: string, to: string) =>
+  git(repo, ["diff-tree", "-r", "--no-renames", "--raw", "-z", from, to]).pipe(
+    Effect.flatMap((result) => {
+      if (result.code !== 0)
+        return Effect.fail(
+          new GitError({
+            detail: `git diff-tree failed (${result.code}): ${`${result.stderr}${result.stdout}`.trim().slice(-400)}`,
+          }),
+        )
+      if (result.stdout === "") return Effect.succeed<ReadonlyArray<TreeChange>>([])
+      const parts = result.stdout.split("\0")
+      const changes: TreeChange[] = []
+      for (let index = 0; index + 1 < parts.length; index += 2) {
+        const header = parts[index] ?? ""
+        const path = parts[index + 1] ?? ""
+        const match = /^:\d{6} (\d{6}) [0-9a-f]{40} ([0-9a-f]{40}) ([A-Z])$/.exec(header)
+        if (match !== null && path !== "")
+          changes.push({
+            mode: match[1] ?? "",
+            object: match[2] ?? "",
+            status: match[3] ?? "",
+            path,
+          })
+      }
+      return Effect.succeed<ReadonlyArray<TreeChange>>(changes)
+    }),
+  )
+
+/** A regular file entry to write into a tree. */
+export interface TreeEntry {
+  readonly path: string
+  readonly mode: "100644" | "100755"
+  readonly object: string
+}
+
+/**
+ * Builds a tree from `baseCommit` with `deleted` paths removed and `files` added or replaced, using
+ * a private index and no work tree.
+ */
+export const applyTreeFiles = (
+  repo: GitRepo,
+  baseCommit: string,
+  files: ReadonlyArray<TreeEntry>,
+  deleted: ReadonlyArray<string>,
+) =>
+  Effect.gen(function* () {
+    const index = withIndex(repo, "reconcile-apply-index")
+    yield* gitOut(index, ["read-tree", baseCommit])
+    if (deleted.length > 0) {
+      const removed = yield* gitInput(
+        index,
+        ["update-index", "--force-remove", "-z", "--stdin"],
+        `${deleted.join("\0")}\0`,
+      )
+      if (removed.code !== 0)
+        return yield* new GitError({
+          detail: `git update-index --force-remove failed (${removed.code}): ${removed.stderr.trim().slice(-400)}`,
+        })
+    }
+    if (files.length > 0) {
+      const lines = files.map((file) => `${file.mode} ${file.object}\t${file.path}\0`).join("")
+      const updated = yield* gitInput(
+        index,
+        ["update-index", "--replace", "-z", "--index-info"],
+        lines,
+      )
+      if (updated.code !== 0)
+        return yield* new GitError({
+          detail: `git update-index --index-info failed (${updated.code}): ${updated.stderr.trim().slice(-400)}`,
+        })
+    }
+    return yield* gitOut(index, ["write-tree"])
+  })
+
 /**
  * Checks `commit` out in `dir`, an empty folder, as a repository of its own that also holds
- * `other`. It does not know the clone, so a program that runs there cannot reach the clone's
+ * `others`. It does not know the clone, so a program that runs there cannot reach the clone's
  * configuration, which `git push` reads together with the credential.
  */
-export const checkOutIn = (repo: GitRepo, dir: string, commit: string, other: string) =>
+export const checkOutIn = (
+  repo: GitRepo,
+  dir: string,
+  commit: string,
+  ...others: ReadonlyArray<string>
+) =>
   Effect.gen(function* () {
     const files: GitRepo = { dir, env: repo.env }
     const source = pathToFileURL(repo.dir).href
@@ -589,7 +735,7 @@ export const checkOutIn = (repo: GitRepo, dir: string, commit: string, other: st
       "--depth=1",
       source,
       commit,
-      other,
+      ...others,
     ])
     yield* gitOut(files, ["checkout", "--quiet", "--detach", commit])
   })
@@ -714,7 +860,14 @@ export const commitTreeWith = (
   )
 }
 
-const commitTree = (repo: GitRepo, tree: string, first: string, second: string, message: string) =>
+/** Creates a merge commit with tree `tree`, parents `first` then `second`, and message `message`. */
+export const commitTree = (
+  repo: GitRepo,
+  tree: string,
+  first: string,
+  second: string,
+  message: string,
+) =>
   gitOut(repo, ["commit-tree", tree, "-p", first, "-p", second, "-m", message]).pipe(
     Effect.flatMap((sha) =>
       fullSha.test(sha)

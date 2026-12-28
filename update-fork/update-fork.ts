@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path"
 import { Console, Data, Effect } from "effect"
 
 import {
+  hideInLog,
   isPlainBranch,
   readFlag,
   readRepository,
@@ -182,7 +183,8 @@ const parseFollow = (raw: string) =>
 /**
  * Reads and checks the inputs from the environment the action sets: `UPDATE_FORK_TOKEN`,
  * `UPDATE_FORK_MODE`, `UPDATE_FORK_UPSTREAM`, `UPDATE_FORK_FOLLOW`, `UPDATE_FORK_PATCHES`,
- * `UPDATE_FORK_CANDIDATE`, `UPDATE_FORK_TARGET`, `UPDATE_FORK_LEAVE_OUT`,
+ * `UPDATE_FORK_PULL_SUFFIX`, `UPDATE_FORK_CANDIDATE`, `UPDATE_FORK_TARGET`,
+ * `UPDATE_FORK_LEAVE_OUT`, `UPDATE_FORK_COMPOSE_MESSAGE`, `UPDATE_FORK_LEAVE_OUT_MESSAGE`,
  * `UPDATE_FORK_ALLOW_LEFT_OUT`, `UPDATE_FORK_COMMIT`, `GITHUB_REPOSITORY` and optionally
  * `RUNNER_TEMP`.
  */
@@ -958,8 +960,7 @@ const writeSummary = (file: string, summary: string) =>
 export const main = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
     const inputs = yield* readInputs(env)
-    yield* Console.log(`::add-mask::${inputs.token}`)
-    yield* Console.log(`::add-mask::${authHeaderSecret(inputs.token)}`)
+    yield* hideInLog(env, inputs.token, authHeaderSecret(inputs.token))
 
     const originUrl = `https://github.com/${inputs.repository}.git`
     const upstreamUrl =
