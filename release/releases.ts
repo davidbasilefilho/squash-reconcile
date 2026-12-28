@@ -8,6 +8,15 @@ const TagObject = open({ object: Target })
 const Commit = open({ committer: open({ date: Schema.String }) })
 const Notes = open({ body: Schema.String })
 const Asset = open({ name: Schema.String, state: Schema.String })
+const CommitCount = Schema.Struct({
+  repository: Schema.NullOr(
+    open({
+      object: Schema.NullOr(
+        open({ history: Schema.optionalKey(open({ totalCount: Schema.Int })) }),
+      ),
+    }),
+  ),
+})
 
 const ReleaseSchema = open({
   id: Schema.Int,
@@ -43,8 +52,11 @@ export interface ReleaseFields {
 
 const tagPath = "refs/tags/"
 
+const commitCountQuery =
+  "query($owner: String!, $name: String!, $oid: GitObjectID!) { repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit { history(first: 0) { totalCount } } } } }"
+
 /** The requests about tags and releases, over the REST API. */
-export const makeReleases = (client: GitHubClient) => ({
+export const makeReleases = (client: GitHubClient, repository: string) => ({
   /** Every tag that starts with `prefix`. GitHub answers with all of them at once. */
   tags: (prefix: string) =>
     client
@@ -95,6 +107,19 @@ export const makeReleases = (client: GitHubClient) => ({
   /** Replaces the fields of a release. */
   update: (id: number, fields: ReleaseFields) =>
     client.write(ReleaseSchema, "PATCH", `/releases/${id}`, fields),
+  /**
+   * The count of commits reachable from a commit, in one request. GitHub offers no first-parent
+   * count without walking every commit.
+   */
+  commitCount: (sha: string) =>
+    Effect.gen(function* () {
+      const [owner = "", name = ""] = repository.split("/")
+      const answer = yield* client.graphql(CommitCount, commitCountQuery, { owner, name, oid: sha })
+      const count = answer.repository?.object?.history?.totalCount
+      if (count === undefined || count < 1)
+        return yield* new ApiError({ detail: `GitHub gave no commit count for the commit ${sha}` })
+      return count
+    }),
   /** Adds a file to a release. */
   upload: (id: number, name: string, file: Blob) =>
     client.upload(Asset, `/releases/${id}/assets?name=${encodeURIComponent(name)}`, file),

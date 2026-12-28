@@ -33,6 +33,7 @@ import {
   treeWithout,
 } from "../src/git.ts"
 import { type ApiError } from "../src/github.ts"
+import { inlineCode } from "../src/markdown.ts"
 import { makeUpstream, type UpstreamApi } from "./github.ts"
 
 /** An update cannot proceed safely; the run fails so a person looks at it. */
@@ -267,21 +268,6 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
 
 // --- Markdown summary -----------------------------------------------------------------------
 
-/** Formats arbitrary text as one inline Markdown code span so it cannot break out of its place. */
-export const mdCode = (text: string): string => {
-  const oneLine = text.replace(/[\r\n\p{Cc}]+/gu, " ")
-  const longest = Math.max(0, ...[...oneLine.matchAll(/`+/g)].map((match) => match[0].length))
-  const fence = "`".repeat(longest + 1)
-  const pad =
-    oneLine.startsWith("`") ||
-    oneLine.endsWith("`") ||
-    oneLine.startsWith(" ") ||
-    oneLine.endsWith(" ")
-      ? " "
-      : ""
-  return `${fence}${pad}${oneLine}${pad}${fence}`
-}
-
 const formatComposeSummary = (
   followLabel: string,
   upstreamCommit: string,
@@ -296,12 +282,12 @@ const formatComposeSummary = (
   const lines = [
     "### Update fork",
     "",
-    `- Following: ${mdCode(followLabel)} at ${mdCode(upstreamCommit.slice(0, 12))}`,
+    `- Following: ${inlineCode(followLabel)} at ${inlineCode(upstreamCommit.slice(0, 12))}`,
     failed
       ? "- Status: Stopped because a patch conflicted; nothing was pushed."
       : changed
-        ? `- Status: Pushed candidate ${mdCode((resultCommit ?? "").slice(0, 12))}.`
-        : `- Status: Already up to date at ${mdCode((resultCommit ?? "").slice(0, 12))}; nothing was pushed.`,
+        ? `- Status: Pushed candidate ${inlineCode((resultCommit ?? "").slice(0, 12))}.`
+        : `- Status: Already up to date at ${inlineCode((resultCommit ?? "").slice(0, 12))}; nothing was pushed.`,
     "",
   ]
   const list = (title: string, items: ReadonlyArray<string>) => {
@@ -312,23 +298,23 @@ const formatComposeSummary = (
   }
   list(
     "Patches in",
-    applied.map((branch) => mdCode(branch)),
+    applied.map((branch) => inlineCode(branch)),
   )
   list(
     "Left out (conflict)",
     leftOut.map((patch) =>
       patch.files.length === 0
-        ? mdCode(patch.branch)
-        : `${mdCode(patch.branch)}: ${patch.files.map(mdCode).join(", ")}`,
+        ? inlineCode(patch.branch)
+        : `${inlineCode(patch.branch)}: ${patch.files.map(inlineCode).join(", ")}`,
     ),
   )
   list(
     "Gone (already in original)",
-    taken.map((branch) => mdCode(branch)),
+    taken.map((branch) => inlineCode(branch)),
   )
   list(
     "Worth a look (a third or more already in original)",
-    review.map((branch) => mdCode(branch)),
+    review.map((branch) => inlineCode(branch)),
   )
   return lines.join("\n")
 }
@@ -726,7 +712,7 @@ export const publish = (ctx: Context) =>
       const summary = [
         "### Update fork",
         "",
-        `- ${mdCode(ctx.target)} is already at ${mdCode(commit.slice(0, 12))}; nothing was pushed.`,
+        `- ${inlineCode(ctx.target)} is already at ${inlineCode(commit.slice(0, 12))}; nothing was pushed.`,
         "",
       ].join("\n")
       return {
@@ -756,7 +742,7 @@ export const publish = (ctx: Context) =>
     const summary = [
       "### Update fork",
       "",
-      `- Moved ${mdCode(ctx.target)} forward to ${mdCode(commit.slice(0, 12))}.`,
+      `- Moved ${inlineCode(ctx.target)} forward to ${inlineCode(commit.slice(0, 12))}.`,
       "",
     ].join("\n")
     return {
