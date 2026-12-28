@@ -154,6 +154,20 @@ export const writtenFiles = (repo: GitRepo, commit: string, files: ReadonlyArray
     return files.filter((_, index) => !/^(set|true)$/.test(fields[index * 3 + 2] ?? ""))
   })
 
+/**
+ * The files of `files` that a rebuild may not change: those a person wrote and, whatever their
+ * mark, those under `.github/`. A workflow there runs with the secrets of the repository, so one
+ * that a build made could give code of a pull request, or of a package it installs, more than the
+ * build has.
+ */
+export const notRebuildable = (repo: GitRepo, commit: string, files: ReadonlyArray<string>) =>
+  writtenFiles(repo, commit, files).pipe(
+    Effect.map((written) => {
+      const byPerson = new Set(written)
+      return files.filter((path) => byPerson.has(path) || /^\.github(?:\/|$)/i.test(path))
+    }),
+  )
+
 const project = "[squash-reconcile](https://github.com/davidbasilefilho/worker-app)"
 
 /** The closing line of every comment posted by the action. */
