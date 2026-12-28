@@ -60,13 +60,13 @@ jobs:
 
 ## What it checks
 
-**The title** has the form of [Conventional Commits](https://www.conventionalcommits.org): `fix: keep the author's commit` or `feat(api): add a search`. When GitHub squashes a pull request, its title can become the commit, so this keeps your history readable. The usual types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore` and `revert`. To turn this check off, set `check-title: false`.
+**The title** has the form of [Conventional Commits](https://www.conventionalcommits.org): `fix: keep the author's commit` or `feat(api): add a search`. When GitHub squashes a pull request, its title can become the commit, so this keeps your history readable. The usual types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore` and `revert`. To turn this check off, set `check-title: false`. If your repository uses another form, set `title-pattern` (a regular expression the whole title has to match) and optionally `title-help` (the sentence shown when a title does not match). Do not combine `title-pattern` with `types`, `emojis` or `scopes`.
 
-**The branches**, when you set `source-branch`. With `source-branch: dev`, only `dev` may open a pull request into `main`. It has to be the `dev` of your repository and not of a fork, protected by a rule, and at the same commit as the pull request.
+**The branches**, when you set `source-branch` or `branches`. Use `source-branch` for your release branch when only one integration branch may enter it: with `source-branch: dev`, only `dev` of your repository (not a fork) may open a pull request into `main`, and it has to be protected and at the same commit as the pull request. It also tells `version-ignore` that pull requests into `release-branch` are releases and always need a new version. Use `branches` to say which branches of your repository may open pull requests into each base, one line per base, such as `dev: feat/** fix/**` and `main: dev`. Any base not listed is refused, and a fork cannot pass as a branch of your repository through its name. Set both together when you want branch naming rules on `dev` and the stronger protection and commit check on `main`.
 
 **Forks**, when you set `allow-forks: false`. Every pull request then has to come from a branch of your repository.
 
-**The version**, when you set `version-file`. It has to be higher than the one on `main`, and three numbers, such as `1.2.3`. The action looks at the result of the merge, so a branch that is behind `dev` passes when `dev` already has the new version. While `main` has no such file, any version passes.
+**The version**, when you set `version-file`. It has to be higher than the one on `main`, and three numbers, such as `1.2.3`. To restrict its form (for example while staying on `0.X.Y`), set `version-pattern` to three parts of a number or `*`, such as `0.*.*`. The action looks at the result of the merge, so a branch that is behind `dev` passes when `dev` already has the new version. While `main` has no such file, any version passes.
 
 A pull request that changes only files in `version-ignore` needs no new version. A renamed file counts under both its names. With `source-branch` set, a pull request into `main` is a release and always needs one.
 
@@ -78,18 +78,22 @@ A pull request that changes only files in `version-ignore` needs no new version.
 
 ## Inputs
 
-| Input            | Default              | What it is                                                                                                                                    |
-| ---------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `token`          | the workflow's token | A token that can read Contents and Pull requests                                                                                              |
-| `check-title`    | `true`               | Whether the title is checked                                                                                                                  |
-| `types`          | the usual types      | The types a title may have, such as `feat, fix, docs`                                                                                         |
-| `emojis`         | none                 | The [emoji](#titles-with-an-emoji) each type starts with. It names the types too, so leave `types` out                                        |
-| `scopes`         | any                  | The scopes a title may name, such as `api, docs`                                                                                              |
-| `release-branch` | `main`               | The branch that receives releases                                                                                                             |
-| `source-branch`  | any                  | The one branch that may open a pull request into the release branch                                                                           |
-| `allow-forks`    | `true`               | Whether a pull request may come from a fork. Into the release branch it cannot once `source-branch` is set                                    |
-| `version-file`   | none                 | The file whose version is checked: a JSON file with a `version`, or a `Cargo.toml`                                                            |
-| `version-ignore` | none                 | The files that can change without a new version, one path or pattern per line, in the syntax of [Bun.Glob](https://bun.com/docs/runtime/glob) |
+| Input             | Default              | What it is                                                                                                                                    |
+| ----------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `token`           | the workflow's token | A token that can read Contents and Pull requests                                                                                              |
+| `check-title`     | `true`               | Whether the title is checked                                                                                                                  |
+| `types`           | the usual types      | The types a title may have, such as `feat, fix, docs`                                                                                         |
+| `emojis`          | none                 | The [emoji](#titles-with-an-emoji) each type starts with. It names the types too, so leave `types` out                                        |
+| `scopes`          | any                  | The scopes a title may name, such as `api, docs`                                                                                              |
+| `title-pattern`   | none                 | A regular expression the whole title has to match, instead of Conventional Commits. Cannot be combined with `types`, `emojis` or `scopes`     |
+| `title-help`      | none                 | The sentence shown when a title does not match `title-pattern`                                                                                |
+| `release-branch`  | `main`               | The branch that receives releases                                                                                                             |
+| `source-branch`   | any                  | The one protected branch of your repository that may open a pull request into the release branch, at the same commit                          |
+| `branches`        | any                  | Which branches of your repository may enter each base, one line per base (`dev: feat/** fix/**`). Unlisted bases are refused                  |
+| `allow-forks`     | `true`               | Whether a pull request may come from a fork. Into the release branch it cannot once `source-branch` is set, and never into a `branches` rule  |
+| `version-file`    | none                 | The file whose version is checked: a JSON file with a `version`, or a `Cargo.toml`                                                            |
+| `version-pattern` | `*.*.*`              | Three parts of a number or `*` that the version has to match, such as `0.*.*`, where `version-file` is checked                                |
+| `version-ignore`  | none                 | The files that can change without a new version, one path or pattern per line, in the syntax of [Bun.Glob](https://bun.com/docs/runtime/glob) |
 
 **To ask for a new version only in a release**, leave the file empty for the other pull requests:
 

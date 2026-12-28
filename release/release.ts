@@ -13,6 +13,7 @@ import {
   Usage,
 } from "../src/action.ts"
 import { type GitHubClient, makeClient } from "../src/github.ts"
+import { fillTemplate, readTemplate } from "../src/template.ts"
 import {
   isPlainVersion,
   isVersion,
@@ -20,7 +21,13 @@ import {
   versionAt,
   type VersionFailure,
 } from "../src/version.ts"
-import { makeReleases, type ReleaseFields, type Releases, type Tag } from "./releases.ts"
+import {
+  commitCount,
+  makeReleases,
+  type ReleaseFields,
+  type Releases,
+  type Tag,
+} from "./releases.ts"
 
 /** The release cannot be made without changing something that is published. */
 export class ReleaseError extends Data.TaggedError("ReleaseError")<{ readonly detail: string }> {
@@ -48,6 +55,8 @@ export interface Inputs {
   readonly prerelease: boolean
   readonly tagPrefix: string
   readonly name: string
+  readonly title: string
+  readonly prereleaseFormat: string
   readonly files: ReadonlyArray<string>
   readonly notes: string
 }
@@ -64,11 +73,17 @@ export interface Outcome {
 /** The longest text GitHub accepts in a release. */
 const maxNotes = 125000
 
+const defaultTitle = "{name} {version}"
+const titleFields = ["name", "version", "tag"]
+const defaultPrereleaseFormat = "dev.{date}.{time}.g{sha}"
+const prereleaseFields = ["date", "time", "sha", "number"]
+
 /**
  * Reads and checks the inputs from the environment the action sets: `RELEASE_TOKEN`,
  * `RELEASE_VERSION`, `RELEASE_VERSION_FILE`, `RELEASE_PRERELEASE`, `RELEASE_TAG_PREFIX`,
- * `RELEASE_NAME`, `RELEASE_FILES` (one path or glob per line) and `RELEASE_NOTES`, and from the run
- * `GITHUB_SHA`, `GITHUB_REPOSITORY` and `GITHUB_WORKSPACE`.
+ * `RELEASE_NAME`, `RELEASE_TITLE`, `RELEASE_PRERELEASE_FORMAT`, `RELEASE_FILES` (one path or glob
+ * per line) and `RELEASE_NOTES`, and from the run `GITHUB_SHA`, `GITHUB_REPOSITORY` and
+ * `GITHUB_WORKSPACE`.
  */
 export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
@@ -98,6 +113,28 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
     const name = input("RELEASE_NAME") || (repository.split("/")[1] ?? "")
     if (/\p{Cc}/u.test(name) || name.length > 100)
       return yield* usage("name must be one line of at most 100 characters")
+    const title = yield* readTemplate("title", input("RELEASE_TITLE") || defaultTitle, titleFields)
+    if (/\p{Cc}/u.test(title) || title.length > 200)
+      return yield* usage("title must be one line of at most 200 characters")
+    const prereleaseFormat = yield* readTemplate(
+      "prerelease-format",
+      input("RELEASE_PRERELEASE_FORMAT") || defaultPrereleaseFormat,
+      prereleaseFields,
+    )
+    if (!prereleaseFormat.includes("{sha}") && !prereleaseFormat.includes("{number}"))
+      return yield* usage(
+        "prerelease-format must include {sha} or {number}, so each commit gets a different version",
+      )
+    const sample = fillTemplate(prereleaseFormat, {
+      date: "2026-01-01",
+      time: "00-00-00",
+      sha: "0000000",
+      number: "1",
+    })
+    if (!isVersion(`1.2.3-${sample}`))
+      return yield* usage(
+        `prerelease-format must make a valid pre-release version after "-", such as ${defaultPrereleaseFormat} or dev.{number}, not ${JSON.stringify(prereleaseFormat)}`,
+      )
     const notes = input("RELEASE_NOTES")
     if (notes.length > maxNotes)
       return yield* usage(`notes is longer than the ${maxNotes} characters GitHub accepts`)
@@ -119,6 +156,8 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       prerelease,
       tagPrefix,
       name,
+      title,
+      prereleaseFormat,
       files,
       notes,
     } satisfies Inputs
@@ -165,13 +204,36 @@ const findFiles = (workspace: string, patterns: ReadonlyArray<string>) =>
 // --- version --------------------------------------------------------------------------------
 
 /**
- * The version of a pre-release of the plain `version`: with the UTC time and the short hash of the
- * commit, so each commit has its own and a rerun gives the same one.
+ * The version of a pre-release of the plain `version`, formatted with `inputs.prereleaseFormat`.
+ * Only asks GitHub for the fields the template uses.
  */
-const developmentVersion = (version: string, time: Date, commit: string) => {
-  const [day = "", rest = ""] = time.toISOString().split("T")
-  return `${version}-dev.${day}.${rest.slice(0, 8).replaceAll(":", "-")}.g${commit.slice(0, 7)}`
-}
+const developmentVersion = (releases: Releases, inputs: Inputs, version: string) =>
+  Effect.gen(function* () {
+    const { commit, prereleaseFormat, repository, token } = inputs
+    let date = ""
+    let time = ""
+    if (prereleaseFormat.includes("{date}") || prereleaseFormat.includes("{time}")) {
+      const committed = yield* releases.commitTime(commit)
+      const [day = "", rest = ""] = committed.toISOString().split("T")
+      date = day
+      time = rest.slice(0, 8).replaceAll(":", "-")
+    }
+    const number = prereleaseFormat.includes("{number}")
+      ? String(yield* commitCount(repository, token, commit))
+      : ""
+    const suffix = fillTemplate(prereleaseFormat, {
+      date,
+      time,
+      sha: commit.slice(0, 7),
+      number,
+    })
+    const result = `${version}-${suffix}`
+    if (!isVersion(result))
+      return yield* fail(
+        `prerelease-format produced ${JSON.stringify(result)}, which is not a valid version. Shorten or change prerelease-format`,
+      )
+    return result
+  })
 
 const releaseVersion = (client: GitHubClient, releases: Releases, inputs: Inputs) =>
   Effect.gen(function* () {
@@ -189,7 +251,7 @@ const releaseVersion = (client: GitHubClient, releases: Releases, inputs: Inputs
       )
     }
     if (!prerelease) return stated
-    return developmentVersion(stated, yield* releases.commitTime(commit), commit)
+    return yield* developmentVersion(releases, inputs, stated)
   })
 
 // --- release --------------------------------------------------------------------------------
@@ -305,7 +367,7 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
       ))
     const fields: ReleaseFields = {
       tag_name: tag,
-      name: `${inputs.name} ${version}`,
+      name: fillTemplate(inputs.title, { name: inputs.name, version, tag }),
       body,
       draft: false,
       prerelease,
