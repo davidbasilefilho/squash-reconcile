@@ -26,12 +26,14 @@ import {
   type TreeEntry,
 } from "../src/git.ts"
 import {
+  buildFailedNote,
   conflictComment,
   conflictMarker,
   type Context,
   type Failure,
   ineligible,
   type PullOutcome,
+  pullMergeMessage,
   type RebuildTarget,
   ReconcileError,
   releaseSources,
@@ -497,6 +499,8 @@ export interface BuildOptions {
    * unprivileged `systemd-run` sandbox; tests pass a local runner where `sudo` is unavailable.
    */
   readonly runCommand?: BuildRunner
+  /** Optional `pull-merge-message` template used for the local merge commit during the build. */
+  readonly pullMergeMessage?: string
 }
 
 /**
@@ -520,7 +524,12 @@ export const buildGenerated = (
     if (sandboxed) yield* requireSystemdSandbox
     yield* ensureTargetCommits(repo, target)
 
-    const message = `Merge branch '${target.base}' into ${target.branch}`
+    const message = pullMergeMessage(
+      options?.pullMergeMessage,
+      target.base,
+      target.branch,
+      target.number,
+    )
     const attempt = yield* merge(repo, target.headSha, target.baseSha, message)
     if (attempt._tag !== "Conflict")
       return yield* fail(
@@ -777,13 +786,9 @@ const commentBuildFailed = (
     const marker = conflictMarker(target.headSha, conflictFiles)
     const comments = yield* ctx.api.comments(target.number)
     if (comments.some((comment) => comment.body?.includes(marker) === true)) return
-    const note =
-      ctx.runUrl === undefined
-        ? "The automatic build of the generated files failed."
-        : `The automatic build of the generated files failed in [this run](${ctx.runUrl}).`
     yield* ctx.api.comment(
       target.number,
-      conflictComment(ctx, target.branch, conflictFiles, marker, target.base, note),
+      conflictComment(ctx, target.branch, conflictFiles, marker, target.base, buildFailedNote(ctx)),
     )
   }).pipe(Effect.ignore)
 
@@ -896,7 +901,12 @@ const applyOne = (
       return outcome("up-to-date", `already holds ${target.base} ${target.baseSha}`)
     if (tip !== target.headSha) return outcome("skipped", "its branch moved while the build ran")
 
-    const message = `Merge branch '${target.base}' into ${target.branch}`
+    const message = pullMergeMessage(
+      ctx.texts?.pullMergeMessage,
+      target.base,
+      target.branch,
+      target.number,
+    )
     const attempt = yield* merge(repo, target.headSha, target.baseSha, message)
     if (attempt._tag !== "Conflict")
       return yield* fail(

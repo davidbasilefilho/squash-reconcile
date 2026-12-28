@@ -3,6 +3,7 @@ import { Data, Effect } from "effect"
 import { isPlainBranch } from "../src/action.ts"
 import { GitError, gitInput, type GitRepo } from "../src/git.ts"
 import { type ApiError, type GitHubApi, type Pull } from "../src/github.ts"
+import { fillTemplate } from "../src/template.ts"
 
 /** A reconciliation cannot proceed safely; the run fails so a person looks at it. */
 export class ReconcileError extends Data.TaggedError("ReconcileError")<{
@@ -32,6 +33,24 @@ export interface Branches {
   readonly stabilization?: string
 }
 
+/** Default template for the merge that brings the release branch back into its source. */
+export const defaultReleaseMergeMessage =
+  "chore: reconcile {from} into {into} after the release squash (#{number})"
+/** Default template for merges that bring the stabilization branch into the integration branch. */
+export const defaultStabilizationMergeMessage = "chore: reconcile {from} into {into} (#{number})"
+/** Default template for merges that bring a base branch into an open pull request. */
+export const defaultPullMergeMessage = "Merge branch '{from}' into {into}"
+
+/** Customizable merge commit messages and pull request comment templates. */
+export interface Texts {
+  readonly releaseMergeMessage?: string
+  readonly stabilizationMergeMessage?: string
+  readonly pullMergeMessage?: string
+  readonly conflictComment?: string
+  readonly keptComment?: string
+  readonly buildFailedNote?: string
+}
+
 /** What a reconciliation needs: the clone, GitHub, the branches and the link back to the run. */
 export interface Context {
   readonly repository: string
@@ -43,6 +62,8 @@ export interface Context {
   /** When true, pull requests conflicting only in `linguist-generated` files are queued to rebuild. */
   readonly rebuildGenerated?: boolean
   readonly runUrl?: string
+  /** Custom merge commit messages and pull request comments; unset fields keep the defaults. */
+  readonly texts?: Texts
   /**
    * Runs once per push attempt, after the reconcile commit exists and before the push, which is
    * where a real race with another push lands. A run leaves it unset; tests use it to move the
@@ -160,13 +181,70 @@ const maxShownFolders = 8
 const maxShownFiles = 5
 const maxShownName = 200
 
-const safeName = (name: string) => {
+/**
+ * Makes a branch or file name safe to place inside a comment: replaces backticks, control
+ * characters and DEL with `?`, and caps the length so comments stay readable and bounded.
+ */
+export const safeName = (name: string) => {
   const chars = Array.from(name, (char) =>
     char === "`" || char < " " || char === "\u007f" ? "?" : char,
   )
   return chars.length > maxShownName
     ? `${chars.slice(0, maxShownName).join("")}...`
     : chars.join("")
+}
+
+/** Formats the message of the merge commit that brings the release branch back into its source. */
+export const releaseMergeMessage = (ctx: Context, from: string, into: string, number: number) =>
+  fillTemplate(ctx.texts?.releaseMergeMessage ?? defaultReleaseMergeMessage, {
+    from,
+    into,
+    number: String(number),
+  })
+
+/** Removes `{number}` together with optional `#`, wrapping parentheses and preceding spaces. */
+export const withoutNumber = (template: string) =>
+  template.replace(/[ \t]*(?:\(#?\{number\}\)|#?\{number\})/g, "")
+
+/**
+ * Formats the message of a merge commit that brings the stabilization branch into the integration
+ * branch. When `number` is omitted (a merge commit without a pull request), `{number}` is removed
+ * along with optional `#`, parentheses and preceding spaces.
+ */
+export const stabilizationMergeMessage = (
+  ctx: Context,
+  from: string,
+  into: string,
+  number?: number,
+) => {
+  const template = ctx.texts?.stabilizationMergeMessage ?? defaultStabilizationMergeMessage
+  return fillTemplate(number === undefined ? withoutNumber(template) : template, {
+    from,
+    into,
+    number: number === undefined ? "" : String(number),
+  })
+}
+
+/** Formats the message of a merge commit that brings a base branch into an open pull request. */
+export const pullMergeMessage = (
+  template: string | undefined,
+  from: string,
+  into: string,
+  number: number,
+) =>
+  fillTemplate(template ?? defaultPullMergeMessage, {
+    from,
+    into,
+    number: String(number),
+  })
+
+/** Formats the line added to a conflict comment when the automatic build failed. */
+export const buildFailedNote = (ctx: Context) => {
+  const template = ctx.texts?.buildFailedNote
+  if (template !== undefined) return fillTemplate(template, { run: ctx.runUrl ?? "" })
+  return ctx.runUrl === undefined
+    ? "The automatic build of the generated files failed."
+    : `The automatic build of the generated files failed in [this run](${ctx.runUrl}).`
 }
 
 /** Formats a singular/plural count for comments. */
@@ -208,9 +286,23 @@ export const conflictComment = (
   marker: string,
   targetBranch = ctx.branches.integration,
   note?: string,
-) =>
-  [
-    `### This pull request conflicts with \`${targetBranch}\``,
+) => {
+  const safeBase = safeName(targetBranch)
+  const safeBranch = safeName(branch)
+  const template = ctx.texts?.conflictComment
+  if (template !== undefined) {
+    const body = fillTemplate(template, {
+      base: safeBase,
+      branch: safeBranch,
+      count: String(files.length),
+      files: listByFolder(files).join("\n"),
+      run: ctx.runUrl ?? "",
+      note: note ?? "",
+    })
+    return `${body}\n${marker}`
+  }
+  return [
+    `### This pull request conflicts with \`${safeBase}\``,
     "",
     `Both changed the same parts of **${countOf(files.length, "file")}**. Your branch is as you left it.`,
     ...(note === undefined ? [] : ["", note]),
@@ -221,10 +313,11 @@ export const conflictComment = (
     "",
     "```sh",
     "git fetch origin",
-    `git switch ${branch}`,
-    `git merge origin/${targetBranch}`,
+    `git switch ${safeBranch}`,
+    `git merge origin/${safeBase}`,
     "```",
     "",
     footer(ctx),
     marker,
   ].join("\n")
+}

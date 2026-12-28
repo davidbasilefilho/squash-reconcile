@@ -63,17 +63,23 @@ Open pull requests into `next` get the same care as those into `dev`, with the s
 
 ## Inputs
 
-| Input                  | Default     | What it is                                                                                     |
-| ---------------------- | ----------- | ---------------------------------------------------------------------------------------------- |
-| `token`                | none        | The App's token (`reconcile` and `push`), or the read-only `github.token` (`build`). Required  |
-| `release-branch`       | `main`      | The branch your releases go into                                                               |
-| `integration-branch`   | `dev`       | The branch your other pull requests go into                                                    |
-| `stabilization-branch` | none        | The branch where a version is closed before its release, such as `next`                        |
-| `skip-branches`        | none        | Branches of open pull requests that are never touched, one name or pattern per line            |
-| `rebuild-generated`    | `false`     | Whether to queue pull requests whose only conflicts are `linguist-generated` files for `build` |
-| `phase`                | `reconcile` | Which job is running: `reconcile`, `build` (without secrets) or `push` (verifies and pushes)   |
-| `build-command`        | none        | Bash command that builds the generated files when `phase` is `build`                           |
-| `rebuilds`             | none        | One entry from `outputs.rebuilds` (`phase: build`), or the whole array (`phase: push`)         |
+| Input                         | Default                                                                    | What it is                                                                                                                                        |
+| ----------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `token`                       | none                                                                       | The App's token (`reconcile` and `push`), or the read-only `github.token` (`build`). Required                                                     |
+| `release-branch`              | `main`                                                                     | The branch your releases go into                                                                                                                  |
+| `integration-branch`          | `dev`                                                                      | The branch your other pull requests go into                                                                                                       |
+| `stabilization-branch`        | none                                                                       | The branch where a version is closed before its release, such as `next`                                                                           |
+| `skip-branches`               | none                                                                       | Branches of open pull requests that are never touched, one name or pattern per line                                                               |
+| `rebuild-generated`           | `false`                                                                    | Whether to queue pull requests whose only conflicts are `linguist-generated` files for `build`                                                    |
+| `phase`                       | `reconcile`                                                                | Which job is running: `reconcile`, `build` (without secrets) or `push` (verifies and pushes)                                                      |
+| `build-command`               | none                                                                       | Bash command that builds the generated files when `phase` is `build`                                                                              |
+| `rebuilds`                    | none                                                                       | One entry from `outputs.rebuilds` (`phase: build`), or the whole array (`phase: push`)                                                            |
+| `release-merge-message`       | `chore: reconcile {from} into {into} after the release squash (#{number})` | Template for the release-back merge commit message. Allowed fields: `{from}`, `{into}`, `{number}`                                                |
+| `stabilization-merge-message` | `chore: reconcile {from} into {into} (#{number})`                          | Template for stabilization-to-integration merge commit messages. Allowed fields: `{from}`, `{into}`, `{number}`                                   |
+| `pull-merge-message`          | `Merge branch '{from}' into {into}`                                        | Template for merging a base branch into an open pull request, including `phase: push`. Allowed fields: `{from}`, `{into}`, `{number}`             |
+| `conflict-comment`            | none                                                                       | Template for the whole conflict comment. Allowed fields: `{base}`, `{branch}`, `{count}`, `{files}`, `{run}`, `{note}`. Empty keeps default       |
+| `kept-comment`                | none                                                                       | Template for the whole stabilization kept-lines comment. Allowed fields: `{base}`, `{branch}`, `{count}`, `{files}`, `{run}`. Empty keeps default |
+| `build-failed-note`           | none                                                                       | Template for the `{note}` line when an automatic build fails. Allowed field: `{run}`. Empty keeps default                                         |
 
 ## Outputs
 
@@ -92,6 +98,42 @@ skip-branches: |
 ```
 
 A pattern that starts with `!` means every branch except the ones it names, so `!main` skips nearly everything.
+
+## Changing the messages and comments
+
+Every message and comment the action leaves in your repository can be replaced, for example to match your commit convention or write comments in another language. Leave an input empty to keep its default text.
+
+- **Merge messages** (`release-merge-message`, `stabilization-merge-message` and `pull-merge-message`) accept `{from}`, `{into}` and `{number}`.
+- For `stabilization-merge-message`, when a commit on the stabilization branch is itself a merge with no pull request, `{number}` is omitted together with an optional `#`, parentheses around it, and spaces right before it (so ` (#{number})` disappears cleanly).
+- **Comments** (`conflict-comment` and `kept-comment`) replace the whole comment and accept `{base}`, `{branch}`, `{count}` (the number of files, such as `3`), `{files}` (the list grouped by folder) and `{run}` (the address of the workflow run, empty when there is none). `conflict-comment` also accepts `{note}`, which is empty unless an automatic build failed. The hidden marker that keeps conflict comments from repeating is always added by the action and is not a field.
+- **`build-failed-note`** replaces the `{note}` line when an automatic build fails and accepts `{run}`.
+
+Branch and file names are escaped the same way whatever the template. An unknown field, an empty first line on a message (including `stabilization-merge-message` without a pull request number), control characters other than line breaks, or a comment that could pass GitHub's 65,536-character limit with the longest file list stops the run before anything is pushed or posted. Values inserted into a template are never read as templates again.
+
+```yaml
+with:
+  release-merge-message: "chore: merge {from} back into {into} (#{number})"
+  stabilization-merge-message: "chore: sync {from} into {into} (#{number})"
+  pull-merge-message: "chore: update {into} from {from} (#{number})"
+  build-failed-note: "Automatic rebuild failed ([run log]({run}))."
+  conflict-comment: |
+    ### Conflicts with `{base}`
+
+    {count} file(s) changed on both branches.
+    {note}
+
+    {files}
+
+    Run `git fetch origin && git switch {branch} && git merge origin/{base}` to resolve them.
+  kept-comment: |
+    ### Some lines stayed from `{base}`
+
+    {count} file(s) from `{branch}` overlapped with `{base}`:
+
+    {files}
+
+    Check [this run]({run}) and open a pull request if a fix is still missing.
+```
 
 ## With a branch that closes a version
 
@@ -213,7 +255,7 @@ jobs:
           rebuilds: ${{ needs.reconcile.outputs.rebuilds }}
 ```
 
-Pass the same `release-branch`, `integration-branch`, `stabilization-branch` and `skip-branches` to `reconcile` and `push`. Inside `build-command`, `$RECONCILE_BASE_BRANCH`, `$RECONCILE_BASE_COMMIT`, `$RECONCILE_HEAD_BRANCH` and `$RECONCILE_HEAD_COMMIT` name the pull request and its base.
+Pass the same `release-branch`, `integration-branch`, `stabilization-branch`, `skip-branches`, and any message or comment inputs to `reconcile` and `push`. Inside `build-command`, `$RECONCILE_BASE_BRANCH`, `$RECONCILE_BASE_COMMIT`, `$RECONCILE_HEAD_BRANCH` and `$RECONCILE_HEAD_COMMIT` name the pull request and its base.
 
 **What is trusted and what is not:**
 

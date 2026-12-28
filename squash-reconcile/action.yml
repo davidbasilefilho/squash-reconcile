@@ -55,6 +55,40 @@ inputs:
       One JSON entry from `outputs.rebuilds` when `phase` is `build`, or the whole JSON array from
       `outputs.rebuilds` when `phase` is `push`. Ignored when `phase` is `reconcile`.
     default: ""
+  release-merge-message:
+    description: >-
+      Template for the merge commit that brings the release branch back into its source after a
+      release. Allowed fields: `{from}`, `{into}` and `{number}`.
+    default: "chore: reconcile {from} into {into} after the release squash (#{number})"
+  stabilization-merge-message:
+    description: >-
+      Template for the merge commits that bring the stabilization branch into the integration
+      branch. Allowed fields: `{from}`, `{into}` and `{number}`. When a commit is itself a merge
+      with no pull request, `{number}` is omitted with optional `#`, parentheses and preceding
+      spaces.
+    default: "chore: reconcile {from} into {into} (#{number})"
+  pull-merge-message:
+    description: >-
+      Template for the merge commit that brings a base branch into an open pull request, including
+      in `phase: push`. Allowed fields: `{from}`, `{into}` and `{number}`.
+    default: "Merge branch '{from}' into {into}"
+  conflict-comment:
+    description: >-
+      Template for the whole conflict comment on a pull request. Allowed fields: `{base}`,
+      `{branch}`, `{count}`, `{files}`, `{run}` and `{note}`. Empty keeps the default comment. The
+      hidden marker is always added.
+    default: ""
+  kept-comment:
+    description: >-
+      Template for the whole comment posted when a pull request into the stabilization branch lost
+      lines to the integration branch. Allowed fields: `{base}`, `{branch}`, `{count}`, `{files}`
+      and `{run}`. Empty keeps the default comment.
+    default: ""
+  build-failed-note:
+    description: >-
+      Template for the `{note}` line added to a conflict comment when the automatic build failed.
+      Allowed field: `{run}`. Empty keeps the default line.
+    default: ""
 
 outputs:
   rebuilds:
@@ -101,6 +135,12 @@ runs:
         RECONCILE_PHASE: ${{ inputs.phase }}
         RECONCILE_BUILD_COMMAND: ${{ inputs.build-command }}
         RECONCILE_REBUILDS: ${{ inputs.rebuilds }}
+        RECONCILE_RELEASE_MERGE_MESSAGE: ${{ inputs.release-merge-message }}
+        RECONCILE_STABILIZATION_MERGE_MESSAGE: ${{ inputs.stabilization-merge-message }}
+        RECONCILE_PULL_MERGE_MESSAGE: ${{ inputs.pull-merge-message }}
+        RECONCILE_CONFLICT_COMMENT: ${{ inputs.conflict-comment }}
+        RECONCILE_KEPT_COMMENT: ${{ inputs.kept-comment }}
+        RECONCILE_BUILD_FAILED_NOTE: ${{ inputs.build-failed-note }}
       run: bun --no-env-file squash-reconcile/main.ts
     - name: Upload the built files
       if: inputs.phase == 'build'
