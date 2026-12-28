@@ -7,8 +7,9 @@ import { $ } from "bun"
 import { Effect } from "effect"
 
 import { gitEnv, type GitRepo } from "../src/git.ts"
+import { inlineCode } from "../src/markdown.ts"
 import { makeUpstream, type UpstreamApi, type UpstreamPull } from "./github.ts"
-import { type Context, gitAccess, mdCode, readInputs, runIn } from "./update-fork.ts"
+import { type Context, gitAccess, readInputs, runIn } from "./update-fork.ts"
 
 const authorA = { name: "Alice", email: "alice@example.com" }
 const authorB = { name: "Bob", email: "bob@example.com" }
@@ -693,8 +694,8 @@ describe("update-fork", () => {
     expect(await hasRef(box.origin, "refs/heads/patched/candidate")).toBe(false)
   })
 
-  test("mdCode keeps untrusted text inside a single Markdown inline code span", () => {
-    expect(mdCode("a`b\n::error::boom")).toBe("``a`b ::error::boom``")
-    expect(mdCode("`edge`")).toBe("`` `edge` ``")
+  test("inlineCode keeps untrusted text inside a single Markdown inline code span", () => {
+    expect(inlineCode("a`b\n::error::boom")).toBe("``a`b ::error::boom``")
+    expect(inlineCode("`edge`")).toBe("`` `edge` ``")
   })
 })
