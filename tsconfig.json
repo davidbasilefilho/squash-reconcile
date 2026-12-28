@@ -16,6 +16,7 @@
     "squash-reconcile",
     "release",
     "check-pull-request",
+    "apply-settings",
     "src",
     "scripts",
     "tests",

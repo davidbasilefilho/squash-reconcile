@@ -59,6 +59,17 @@ const actions: ReadonlyArray<[string, Record<string, string>]> = [
       CHECK_VERSION_IGNORE: "version-ignore",
     },
   ],
+  [
+    "apply-settings",
+    {
+      SETTINGS_TOKEN: "token",
+      SETTINGS_MODE: "mode",
+      SETTINGS_FILES: "files",
+      SETTINGS_ENVIRONMENT: "environment",
+      SETTINGS_APPROVED: "approved",
+      SETTINGS_ALWAYS_ASK: "always-ask",
+    },
+  ],
 ]
 
 describe.each(actions)("%s", (name, variables) => {
