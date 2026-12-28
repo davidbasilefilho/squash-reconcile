@@ -2,7 +2,7 @@ import { appendFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join } from "node:path"
 
-import { Console, Data, Effect } from "effect"
+import { Data, Effect } from "effect"
 
 import {
   hideInLog,
@@ -11,6 +11,7 @@ import {
   readRepository,
   readToken,
   reportErrors,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import {
@@ -995,7 +996,7 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
     const summaryFile = env["GITHUB_STEP_SUMMARY"] ?? ""
     if (summaryFile !== "") yield* writeSummary(summaryFile, outcome.summary)
 
-    yield* Console.log(outcome.summary)
+    yield* showInLog(outcome.summary)
 
     if (inputs.mode === "compose" && outcome.leftOut.length > 0 && !inputs.allowLeftOut) {
       const detail = outcome.leftOut

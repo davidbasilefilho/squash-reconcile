@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises"
 
-import { Console, Data, Effect, Schema } from "effect"
+import { Data, Effect, Schema } from "effect"
 
 import {
   hideInLog,
@@ -9,6 +9,7 @@ import {
   readRepository,
   readToken,
   reportErrors,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import { type ApiError, type GitHubClient, makeClient, open, orAbsent } from "../src/github.ts"
@@ -429,7 +430,7 @@ export const applySettings = (client: GitHubClient, inputs: Inputs, summaryFile?
       if (summaryFile !== undefined && summaryFile !== "")
         yield* writeFile(summaryFile, summary, "the run summary")
       const changes = plan.visibleChanges || inputs.alwaysAsk
-      yield* Console.log(
+      yield* showInLog(
         changes
           ? `Plan found changes to confirm (approved=${plan.digest}).`
           : "No changes are needed.",
@@ -556,9 +557,7 @@ export const applySettings = (client: GitHubClient, inputs: Inputs, summaryFile?
       ]
       yield* writeFile(summaryFile, `${lines.join("\n")}\n`, "the run summary")
     }
-    yield* Console.log(
-      made.length === 0 ? "No changes were needed." : `Applied: ${made.join("; ")}.`,
-    )
+    yield* showInLog(made.length === 0 ? "No changes were needed." : `Applied: ${made.join("; ")}.`)
     return { changes: made.length > 0, approved: plan.digest } satisfies Outcome
   })
 

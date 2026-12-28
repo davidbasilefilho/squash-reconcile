@@ -2,9 +2,9 @@ import { constants } from "node:fs"
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { dirname, join, resolve as resolvePath } from "node:path"
 
-import { Console, Effect, Schema } from "effect"
+import { Effect, Schema } from "effect"
 
-import { isPlainBranch, Usage } from "../src/action.ts"
+import { isPlainBranch, showInLog, Usage } from "../src/action.ts"
 import {
   applyTreeFiles,
   blobBytes,
@@ -678,7 +678,7 @@ export const buildGenerated = (
         writeFile(join(buildDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`),
       catch: () => new ReconcileError({ detail: `Cannot write manifest in ${buildDir}` }),
     })
-    yield* Console.log(
+    yield* showInLog(
       `Built #${target.number} (${target.branch}): ${files.length} generated file(s) written, ${deleted.length} deleted`,
     )
   })
@@ -981,7 +981,7 @@ export const applyRebuilds = (
       )
     }
     for (const entry of outcomes)
-      yield* Console.log(
+      yield* showInLog(
         `#${entry.number} ${entry.branch}: ${entry.result} (${entry.detail.replace(/\s+/g, " ")})`,
       )
     const failed = outcomes.filter((entry) => entry.result === "failed")

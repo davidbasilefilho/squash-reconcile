@@ -2,7 +2,7 @@ import { appendFile } from "node:fs/promises"
 import { basename, isAbsolute, resolve } from "node:path"
 
 import { Glob } from "bun"
-import { Console, Data, Effect } from "effect"
+import { Data, Effect } from "effect"
 
 import {
   hideInLog,
@@ -11,6 +11,8 @@ import {
   readRepository,
   readToken,
   reportErrors,
+  reportNotice,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import { type GitHubClient, makeClient } from "../src/github.ts"
@@ -298,8 +300,8 @@ const reportLeftovers = (releases: Releases, tag: string, own: number) =>
       ({ id, tag_name: name, body }) => id !== own && name === tag && body === unfinished,
     )
     if (left.length > 0)
-      yield* Console.log(
-        `::notice::${left.length} unfinished draft(s) of ${tag} from other runs are among the releases. You can delete them there once no run is in progress`,
+      yield* reportNotice(
+        `${left.length} unfinished draft(s) of ${tag} from other runs are among the releases. You can delete them there once no run is in progress`,
       )
   }).pipe(Effect.ignore)
 
@@ -339,7 +341,7 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
         return yield* fail(
           `The release ${tag} is published without ${missing.join(", ")}. A published release is never changed, so raise the version`,
         )
-      yield* Console.log(`The release ${tag} is already published, so nothing changed`)
+      yield* showInLog(`The release ${tag} is already published, so nothing changed`)
       return { version, tag, created: false } satisfies Outcome
     }
 
@@ -395,7 +397,7 @@ export const release = (client: GitHubClient, inputs: Inputs) =>
       yield* releases.update(draft.id, fields)
       yield* reportLeftovers(releases, tag, draft.id)
     }
-    yield* Console.log(`Published the release ${tag}`)
+    yield* showInLog(`Published the release ${tag}`)
     return { version, tag, created: true } satisfies Outcome
   })
 

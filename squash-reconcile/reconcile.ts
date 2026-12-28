@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 
 import { $ } from "bun"
-import { Console, Effect, Option } from "effect"
+import { Effect, Option } from "effect"
 
 import {
   hideInLog,
@@ -12,6 +12,7 @@ import {
   readRepository,
   readToken,
   reportErrors,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import {
@@ -163,7 +164,7 @@ export const reconcileReleaseIntoIntegration = (base: Context) =>
     for (const source of sources) {
       const tip = yield* headOf(ctx, source)
       if (tip === undefined || !(yield* isAncestor(repo, head, tip))) continue
-      yield* Console.log(`${release} ${head} is already an ancestor of ${source} ${tip}`)
+      yield* showInLog(`${release} ${head} is already an ancestor of ${source} ${tip}`)
       return { _tag: "AlreadyReconciled" } as const satisfies ReleaseOutcome
     }
 
@@ -214,7 +215,7 @@ export const reconcileReleaseIntoIntegration = (base: Context) =>
           return yield* fail(
             `Pushed ${created} but ${release} is still not an ancestor of ${integration}`,
           )
-        yield* Console.log(`Pushed ${created}: ${release} is now an ancestor of ${integration}`)
+        yield* showInLog(`Pushed ${created}: ${release} is now an ancestor of ${integration}`)
         return { _tag: "Reconciled", merge: created } as const satisfies ReleaseOutcome
       }
       if (pushed._tag === "Protected")
@@ -224,11 +225,11 @@ export const reconcileReleaseIntoIntegration = (base: Context) =>
       if (pushed._tag === "Refused")
         return yield* fail(`Could not push to ${integration}: ${pushed.detail}`)
 
-      yield* Console.log(`Attempt ${attempt}: ${integration} moved before the push; deciding again`)
+      yield* showInLog(`Attempt ${attempt}: ${integration} moved before the push; deciding again`)
       ctx.heads.delete(integration)
       target = yield* needBranch(ctx, integration)
       if (yield* isAncestor(repo, head, target)) {
-        yield* Console.log(`${release} ${head} is now an ancestor of ${integration} ${target}`)
+        yield* showInLog(`${release} ${head} is now an ancestor of ${integration} ${target}`)
         return { _tag: "AlreadyReconciled" } as const satisfies ReleaseOutcome
       }
     }
@@ -408,7 +409,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       if (head === undefined) return { _tag: "NoBranch" } as const satisfies StabilizationOutcome
       const target = yield* needBranch(ctx, integration)
       if (yield* isAncestor(repo, head, target)) {
-        yield* Console.log(`${stabilization} ${head} is already an ancestor of ${integration}`)
+        yield* showInLog(`${stabilization} ${head} is already an ancestor of ${integration}`)
         return { _tag: "AlreadyReconciled" } as const satisfies StabilizationOutcome
       }
 
@@ -434,7 +435,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       const script = brought.length > 0 ? yield* textOf(repo, target, afterMergeScript) : undefined
       if (script !== undefined) tip = yield* finishMerge(ctx, script, tip, target)
       else if (brought.length > 0)
-        yield* Console.log(
+        yield* showInLog(
           `${integration} has no ${afterMergeScript}, so the merged files stay as they are`,
         )
       const kept: KeptConflict[] = []
@@ -442,7 +443,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       for (const change of brought) {
         // The comment shortens a long list and leaves generated files out; this has them all.
         if (change.files.length > 0)
-          yield* Console.log(
+          yield* showInLog(
             `#${change.number} did not fit ${integration} in ${JSON.stringify(change.files)}`,
           )
         const files = yield* writtenFiles(repo, target, change.files)
@@ -457,7 +458,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       const pushed = yield* push(repo, tip, integration, target)
       if (pushed._tag === "Pushed") {
         ctx.heads.set(integration, tip)
-        yield* Console.log(`Pushed ${tip}: ${stabilization} is now an ancestor of ${integration}`)
+        yield* showInLog(`Pushed ${tip}: ${stabilization} is now an ancestor of ${integration}`)
         for (const entry of keptComments)
           yield* ctx.api.comment(entry.change.number, keptComment(ctx, entry.change, entry.branch))
         return { _tag: "Reconciled", merge: tip, kept } as const satisfies StabilizationOutcome
@@ -468,7 +469,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
         )
       if (pushed._tag === "Refused")
         return yield* fail(`Could not push to ${integration}: ${pushed.detail}`)
-      yield* Console.log(`Attempt ${attempt}: ${integration} moved before the push; deciding again`)
+      yield* showInLog(`Attempt ${attempt}: ${integration} moved before the push; deciding again`)
       ctx.heads.delete(integration)
       ctx.heads.delete(stabilization)
     }
@@ -641,7 +642,7 @@ const updatePull = (
       if (pushed._tag === "Protected")
         return outcome("skipped", `its branch is protected: ${pushed.detail}`)
       if (pushed._tag === "Refused") return outcome("failed", `push refused: ${pushed.detail}`)
-      yield* Console.log(`#${pull.number}: ${branch} moved (attempt ${attempt}); deciding again`)
+      yield* showInLog(`#${pull.number}: ${branch} moved (attempt ${attempt}); deciding again`)
       ctx.heads.delete(branch)
       ctx.heads.delete(targetBranch)
     }
@@ -722,7 +723,7 @@ export const reconcileIntegrationIntoPulls = (
       )
     }
     for (const entry of outcomes)
-      yield* Console.log(
+      yield* showInLog(
         `#${entry.number} ${entry.branch}: ${entry.result} (${entry.detail.replace(/\s+/g, " ")})`,
       )
     const failed = outcomes.filter((entry) => entry.result === "failed")

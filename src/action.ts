@@ -43,6 +43,9 @@ export const readToken = (value: string | undefined, whenEmpty: string) => {
       )
 }
 
+/** A line break or a `%` escape would end the command that `message` is part of. */
+const onOneLine = (message: string) => message.replace(/[\s\p{Cc}]+/gu, " ").replaceAll("%", "%25")
+
 /**
  * Asks GitHub to hide each of `secrets` in the log of the run. Outside GitHub Actions nothing reads
  * that request, and printing it would only show the secret, so a local run prints nothing.
@@ -54,6 +57,27 @@ export const hideInLog = (
   env["GITHUB_ACTIONS"] === "true"
     ? Effect.forEach(secrets, (secret) => Console.log(`::add-mask::${secret}`), { discard: true })
     : Effect.void
+
+/**
+ * Writes `text` to the log of the run. The runner reads a command from a line that starts with `::`
+ * and from `##[` anywhere in one, so both are broken up: a branch, file or ruleset name in `text`
+ * can start none.
+ */
+export const showInLog = (text: string) =>
+  Console.log(
+    text
+      .split(/\r\n|\r|\n/)
+      .map((line) =>
+        line
+          .replace(/\p{Cc}+/gu, " ")
+          .replaceAll("##[", "## [")
+          .replace(/^(\s*):(?=:)/u, "$1: "),
+      )
+      .join("\n"),
+  )
+
+/** Shows `message` as a notice of the run, on the line of its own command. */
+export const reportNotice = (message: string) => Console.log(`::notice::${onOneLine(message)}`)
 
 const repositoryName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 
@@ -79,10 +103,7 @@ export const readFlag = (name: string, value: string | undefined) =>
  */
 export const reportErrors = (messages: ReadonlyArray<string>) =>
   Effect.gen(function* () {
-    for (const message of messages) {
-      const line = message.replace(/[\s\p{Cc}]+/gu, " ").replaceAll("%", "%25")
-      yield* Console.error(`::error::${line}`)
-    }
+    for (const message of messages) yield* Console.error(`::error::${onOneLine(message)}`)
     yield* Effect.sync(() => {
       process.exitCode = 1
     })
