@@ -1,4 +1,4 @@
-import { Console, Effect, Schema } from "effect"
+import { Effect, Schema } from "effect"
 
 import {
   hideInLog,
@@ -7,6 +7,7 @@ import {
   readRepository,
   readToken,
   reportErrors,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import { type GitHubClient, makeClient, open, orAbsent } from "../src/github.ts"
@@ -418,5 +419,5 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
     const event = yield* readEvent(inputs.eventPath)
     const problems = yield* findProblems(makeClient(inputs), inputs.rules, event, inputs.merged)
     if (problems.length > 0) return yield* reportErrors(problems)
-    yield* Console.log("Found no problem in the pull request")
+    yield* showInLog("Found no problem in the pull request")
   }).pipe(Effect.catch((error: Usage) => reportErrors([`${error._tag}: ${error.message}`])))

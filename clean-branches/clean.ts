@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises"
 
-import { Console, Data, Effect, Schema } from "effect"
+import { Data, Effect, Schema } from "effect"
 
 import {
   hideInLog,
@@ -9,6 +9,7 @@ import {
   readRepository,
   readToken,
   reportErrors,
+  showInLog,
   Usage,
 } from "../src/action.ts"
 import { type ApiError, type GitHubClient, makeClient, open } from "../src/github.ts"
@@ -793,8 +794,6 @@ const formatSummary = (outcome: Outcome, shouldDelete: boolean): string => {
   return `${lines.join("\n")}\n`
 }
 
-const cleanLogLine = (value: string) => value.replace(/[\r\n\t\p{Cc}]+/gu, " ")
-
 const writeFile = (file: string, content: string) =>
   Effect.tryPromise({
     try: () => appendFile(file, content),
@@ -910,13 +909,13 @@ export const cleanBranches = (client: GitHubClient, inputs: Inputs, summaryFile?
 
     if (inputs.shouldDelete) {
       for (const branch of deleted) {
-        yield* Console.log(`Deleted ${cleanLogLine(branch.name)} (${branch.tipOid}).`)
+        yield* showInLog(`Deleted ${branch.name} (${branch.tipOid}).`)
       }
-      yield* Console.log(
+      yield* showInLog(
         `Deleted ${deleted.length} branch(es), kept ${skippedOpen.length} for open pull requests, could not delete ${notDeleted.length}, listed ${plan.forReview.length} for a person to judge.`,
       )
     } else {
-      yield* Console.log(
+      yield* showInLog(
         `Found ${plan.deletable.length} branch(es) ready to delete and ${plan.forReview.length} for a person to judge.`,
       )
     }

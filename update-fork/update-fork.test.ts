@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { $ } from "bun"
 import { Effect } from "effect"
 
-import { gitEnv, type GitRepo } from "../src/git.ts"
+import { git, gitEnv, type GitRepo } from "../src/git.ts"
 import { inlineCode } from "../src/markdown.ts"
 import { makeUpstream, type MergedInfo, type UpstreamApi } from "./github.ts"
 import { type Context, gitAccess, readInputs, runIn } from "./update-fork.ts"
@@ -519,6 +519,35 @@ describe("update-fork", () => {
       }),
     ).rejects.toThrow("Could not push")
     expect(await refSha(box.origin, "refs/heads/patched/main")).toBe(racer)
+  })
+
+  test("refuses to push the first candidate over a branch that appeared meanwhile", async () => {
+    const box = await sandbox()
+    const base = await commit(box.upstreamWork, { "a.txt": "0\n" }, "initial")
+    await g(box.upstreamWork, ["push", "-q", "origin", "main"])
+    await g(box.forkWork, ["fetch", "-q", box.upstream, "main"])
+    await g(box.forkWork, ["checkout", "-q", "-B", "patches/01-a", base])
+    await commit(box.forkWork, { "p.txt": "1\n" }, "feat: p")
+    await g(box.forkWork, ["push", "-q", "origin", "patches/01-a"])
+
+    await expect(
+      runCompose(box, {
+        // An ancestor of the candidate, so a push without the lease would move it.
+        beforePush: Effect.promise(async () => {
+          await g(box.forkWork, ["push", "-q", "origin", `${base}:refs/heads/patched/candidate`])
+        }),
+      }),
+    ).rejects.toThrow("Could not push")
+    expect(await refSha(box.origin, "refs/heads/patched/candidate")).toBe(base)
+  })
+
+  test("programs that Git starts do not see the token", async () => {
+    process.env["UPDATE_FORK_TOKEN"] = "secret-token"
+    const alias = "alias.show-token=!echo ${UPDATE_FORK_TOKEN:-none}"
+    const result = await Effect.runPromise(
+      git({ dir: tmpdir(), env: baseEnv }, ["-c", alias, "show-token"]),
+    ).finally(() => delete process.env["UPDATE_FORK_TOKEN"])
+    expect(result.stdout.trim()).toBe("none")
   })
 
   test("refuses unsafe branch inputs and unsafe remote patch branch names", async () => {
