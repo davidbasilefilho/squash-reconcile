@@ -71,6 +71,7 @@ import {
   buildGenerated,
   decodeRebuildTarget,
   decodeRebuildTargets,
+  mergeForRebuild,
 } from "./generated.ts"
 
 const fail = (detail: string) => Effect.fail(new ReconcileError({ detail }))
@@ -597,8 +598,9 @@ const updatePull = (
         const reason = yield* squashOnlyConflict(ctx, tip, target, yield* mergedPulls, targetBranch)
         if (reason !== undefined) {
           if (ctx.rebuildGenerated === true) {
-            const nonGenerated = yield* writtenFiles(repo, target, attemptMerge.files)
-            if (nonGenerated.length === 0)
+            const sides = { baseSha: target, headSha: tip }
+            const { merged } = yield* mergeForRebuild(repo, sides, attemptMerge.files, message)
+            if (merged !== undefined)
               return outcome(
                 "rebuild",
                 `conflicts only in generated files (${attemptMerge.files.join(", ")}); queued for rebuild`,

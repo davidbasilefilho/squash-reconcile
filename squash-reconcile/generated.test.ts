@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -383,6 +383,48 @@ describe("generated-only conflict detection", () => {
     expect(await remoteSha(box, "feat-590")).toBe(tip590)
   })
 
+  test("comments instead of queueing when the merge would bring a written file back, or touch a workflow", async () => {
+    const box = await sandbox()
+    const written = "a\n1\n2\n3\n4\n5\n6\n"
+    const lock = ".github/workflows/a.lock.yml"
+    const base = await commit(
+      box.seed,
+      {
+        ".gitattributes": "dist/** linguist-generated\n*.lock.yml linguist-generated\n",
+        a: written,
+        "dist/b": "0\n",
+        [lock]: "0\n",
+      },
+      "chore: base",
+    )
+    await g(box.seed, "branch", "dev")
+    await g(box.seed, "checkout", "-q", "-b", "next")
+    await g(box.seed, "mv", "a", "x")
+    const nextHead = await commit(box.seed, { "dist/b": "1\n", [lock]: "1\n" }, "feat: move (#1)")
+    await g(box.seed, "checkout", "-q", "-b", "feat-copy", base)
+    const copy = { a: `${written}pr\n`, x: written, "dist/b": "2\n" }
+    const copied = await commit(box.seed, copy, "feat: copy")
+    await g(box.seed, "checkout", "-q", "-b", "feat-lock", base)
+    const locked = await commit(box.seed, { [lock]: "2\n" }, "feat: lock")
+    await g(box.seed, "checkout", "-q", "dev")
+    await publish(box)
+    const { api, state } = fakeGitHub(box)
+    state.commitPulls.set(nextHead, [
+      pullOf({ number: 1, head: "f1", headSha: nextHead, base: "next", mergeSha: nextHead }),
+    ])
+    state.pulls = [
+      pullOf({ number: 2, head: "feat-copy", headSha: copied, base: "next" }),
+      pullOf({ number: 3, head: "feat-lock", headSha: locked, base: "next" }),
+    ]
+
+    const rebuilds = await succeeds(
+      reconcileIntegration(contextFor(box, api, { rebuildGenerated: true })),
+    )
+    expect(rebuilds).toEqual([])
+    expect(state.comments.get(2)).toHaveLength(1)
+    expect(state.comments.get(3)).toHaveLength(1)
+  })
+
   test("reads linguist-generated from the base branch, never from the pull request's own .gitattributes", async () => {
     const { box, api, state, base } = await generatedRepo()
     await g(box.seed, "checkout", "-q", "-b", "evil-attr", base)
@@ -538,7 +580,8 @@ describe("build and push phases", () => {
         localBuild,
       ),
     )
-    const outcomes = await succeeds(applyRebuilds(devOnly, rebuilds, box.buildRoot))
+    // The download step gives a single artifact no folder of its own.
+    const outcomes = await succeeds(applyRebuilds(devOnly, rebuilds, artifactDir))
     expect(outcomes.map((o) => o.result)).toEqual(["rebuilt"])
     expect(await g(box.remote, "show", "feat-dev-pr:dist/out.txt")).toBe("a1+b1")
     expect(await remoteIsAncestor(box, devHead, "feat-dev-pr")).toBe(true)
@@ -1003,12 +1046,13 @@ describe("security guards for generated rebuilds", () => {
     expect(await remoteSha(box, "feat-sym")).toBe(tip)
   })
 
-  test("push refuses a forged baseSha, an unprotected base branch, or unmarking overrides inside a generated folder", async () => {
+  test("push refuses a forged baseSha, an unprotected base branch, another build, unmarked files and workflow files, each for its own reason", async () => {
     const box = await sandbox()
     const base = await commit(
       box.seed,
       {
-        ".gitattributes": "dist/** linguist-generated\ndist/keep.txt -linguist-generated\n",
+        ".gitattributes":
+          "dist/** linguist-generated\ndist/keep.txt -linguist-generated\n.github/** linguist-generated\n",
         "src/a.txt": "a0\n",
         "dist/bundle.txt": "b0\n",
         "dist/keep.txt": "human\n",
@@ -1041,32 +1085,52 @@ describe("security guards for generated rebuilds", () => {
 
     const artifactDir = join(box.buildRoot, artifactName(80))
     await mkdir(join(artifactDir, "blobs"), { recursive: true })
-    const payload = new TextEncoder().encode("hijacked\n")
+    const payload = new TextEncoder().encode("built\n")
     const digest = new Bun.CryptoHasher("sha256").update(payload).digest("hex")
     await writeFile(join(artifactDir, "blobs", digest), payload)
-    await writeFile(
-      join(artifactDir, "manifest.json"),
-      JSON.stringify({
-        version: 1,
-        ...target,
-        files: [{ path: "dist/keep.txt", mode: "100644", sha256: digest }],
-        deleted: [],
-      }),
-    )
-    expect(await failsWith(applyRebuilds(contextFor(box, api), [target], box.buildRoot))).toContain(
-      "#80",
-    )
+    const built = (path: string, claimed: RebuildTarget = target) =>
+      writeFile(
+        join(artifactDir, "manifest.json"),
+        JSON.stringify({
+          version: 1,
+          ...claimed,
+          files: [{ path, mode: "100644", sha256: digest }],
+          deleted: [],
+        }),
+      )
+    const refusal = async (queued: RebuildTarget) => {
+      const lines: string[] = []
+      const log = spyOn(console, "log").mockImplementation((line: string) => void lines.push(line))
+      await failsWith(applyRebuilds(contextFor(box, api), [queued], box.buildRoot)).finally(() =>
+        log.mockRestore(),
+      )
+      return lines.join("\n")
+    }
+
+    await built("dist/keep.txt")
+    expect(await refusal(target)).toContain("not marked linguist-generated in next: dist/keep.txt")
+    for (const path of [".github/workflows/evil.yml", ".GitHub/workflows/evil.yml"]) {
+      await built(path)
+      expect(await refusal(target)).toContain(`under .github or not marked`)
+    }
+    await built("dist/bundle.txt", { ...target, number: 81 })
+    expect(await refusal(target)).toContain("does not match the queued pull request")
+    await built("dist/bundle.txt", { ...target, headSha: base })
+    expect(await refusal(target)).toContain("does not match the queued pull request")
 
     const forgedBase: RebuildTarget = { ...target, baseSha: tip }
-    expect(
-      await failsWith(applyRebuilds(contextFor(box, api), [forgedBase], box.buildRoot)),
-    ).toContain("#80")
+    await built("dist/bundle.txt", forgedBase)
+    expect(await refusal(forgedBase)).toContain("is not part of next's history")
 
+    await built("dist/bundle.txt")
     state.open = ["next"]
-    expect(await failsWith(applyRebuilds(contextFor(box, api), [target], box.buildRoot))).toContain(
-      "#80",
-    )
+    expect(await refusal(target)).toContain("next is not a protected branch")
     expect(await remoteSha(box, "feat-override")).toBe(tip)
+
+    // The same files pass once nothing is wrong, so each refusal above had its own reason.
+    state.open = []
+    const outcomes = await succeeds(applyRebuilds(contextFor(box, api), [target], box.buildRoot))
+    expect(outcomes.map((entry) => entry.result)).toEqual(["rebuilt"])
   })
 
   test("push never pushes to a long-lived branch, a moved branch, a closed PR or a skipped branch", async () => {
@@ -1186,6 +1250,8 @@ describe("security guards for generated rebuilds", () => {
         // Folders that a hosted runner opens to every user.
         'for dir in /opt /usr/share /usr/local/bin /var/tmp/..; do if touch "$dir/.srb-escape" 2>/dev/null; then echo "FAIL:$dir"; exit 1; fi; done',
         'touch /tmp/own && touch "$HOME/own"',
+        // Its shared memory is its own: writable, and without what the runner put there.
+        `touch /dev/shm/own; if [ -e "/dev/shm/srb-runner-${parentPid}" ]; then echo "FAIL:shm"; exit 1; fi`,
         "bun --version >/dev/null",
         // 4. Tokens stripped and HOME isolated.
         'if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] || [ -n "${RECONCILE_TOKEN:-}" ]; then echo "FAIL:env"; exit 1; fi',
@@ -1195,9 +1261,12 @@ describe("security guards for generated rebuilds", () => {
         "echo $! > dist/bundle.txt",
       ].join("\n")
 
+      const shared = `/dev/shm/srb-runner-${parentPid}`
+      await writeFile(shared, "")
       try {
         await succeeds(buildGenerated({ dir: box.runner, env }, target!, cmd, artifactDir))
       } finally {
+        await rm(shared, { force: true })
         if (prevRuntime === undefined) delete process.env["ACTIONS_RUNTIME_TOKEN"]
         else process.env["ACTIONS_RUNTIME_TOKEN"] = prevRuntime
         if (prevToken === undefined) delete process.env["RECONCILE_TOKEN"]

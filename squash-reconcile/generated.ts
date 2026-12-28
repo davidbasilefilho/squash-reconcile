@@ -34,11 +34,11 @@ import {
   ineligible,
   type PullOutcome,
   pullMergeMessage,
+  notRebuildable,
   type RebuildTarget,
   ReconcileError,
   releaseSources,
   setupDocs,
-  writtenFiles,
 } from "./context.ts"
 
 const fail = (detail: string) => Effect.fail(new ReconcileError({ detail }))
@@ -145,6 +145,29 @@ export const isSafeGitPath = (path: string): boolean => {
 
 const sha256Of = (bytes: Uint8Array): string =>
   new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
+
+/**
+ * Merges `target` for a rebuild, which `conflicts` allows only when a build writes every file that
+ * the merge cannot settle by itself. `blocked` has the other files, those that a choice between two
+ * renames took away or brought back included, and then a person has to merge.
+ */
+export const mergeForRebuild = (
+  repo: GitRepo,
+  target: Pick<RebuildTarget, "baseSha" | "headSha">,
+  conflicts: ReadonlyArray<string>,
+  message: string,
+) =>
+  Effect.gen(function* () {
+    const blocked = yield* notRebuildable(repo, target.baseSha, conflicts)
+    if (blocked.length > 0) return { blocked } as const
+    // It fails when either choice would lose a change, which is a person's to settle too.
+    const merged = yield* mergePreferOurs(repo, target.headSha, target.baseSha, message).pipe(
+      Effect.catchTag("GitError", () => Effect.succeed(undefined)),
+    )
+    if (merged === undefined) return { blocked: conflicts } as const
+    const chosen = yield* notRebuildable(repo, target.baseSha, merged.files)
+    return chosen.length > 0 ? ({ blocked: chosen } as const) : { blocked: [], merged }
+  })
 
 /** Parameters passed to a `BuildRunner` that executes `build-command`. */
 export interface BuildRun {
@@ -356,6 +379,9 @@ const runSandboxedBuild: BuildRunner = ({ workDir, homeDir, sandboxDir, command,
             `ReadWritePaths=${workDir} ${homeDir}`,
             "-p",
             "PrivateDevices=yes",
+            // The machine's own /dev/shm stays open to every user, so the command gets another.
+            "-p",
+            "TemporaryFileSystem=/dev/shm:mode=1777",
             "-p",
             "KillMode=control-group",
             ...Object.entries(runEnv).map(([key, value]) => `--setenv=${key}=${value}`),
@@ -535,13 +561,12 @@ export const buildGenerated = (
       return yield* fail(
         `#${target.number} (${target.branch}) no longer conflicts with ${target.base}`,
       )
-    const realConflicts = yield* writtenFiles(repo, target.baseSha, attempt.files)
-    if (realConflicts.length > 0)
+    const { blocked, merged } = yield* mergeForRebuild(repo, target, attempt.files, message)
+    if (merged === undefined)
       return yield* fail(
-        `#${target.number} (${target.branch}) has conflicts in non-generated files: ${realConflicts.slice(0, 10).join(", ")}`,
+        `#${target.number} (${target.branch}) has conflicts in files a build cannot settle: ${blocked.slice(0, 10).join(", ")}`,
       )
 
-    const merged = yield* mergePreferOurs(repo, target.headSha, target.baseSha, message)
     // Remove any stale manifest before running so a failed build never leaves one behind.
     yield* Effect.promise(() => rm(join(buildDir, "manifest.json"), { force: true }))
     // Lock the clone to owner-only so the unprivileged build user can never read or write it.
@@ -616,14 +641,14 @@ export const buildGenerated = (
       if (change.status !== "D" && change.mode !== "100644" && change.mode !== "100755")
         return yield* fail(`The build created a non-regular file: ${change.path}`)
     }
-    const nonGenerated = yield* writtenFiles(
+    const nonGenerated = yield* notRebuildable(
       repo,
       target.baseSha,
       changes.map((change) => change.path),
     )
     if (nonGenerated.length > 0)
       return yield* fail(
-        `The build changed files not marked linguist-generated in ${target.base}: ${nonGenerated.slice(0, 10).join(", ")}`,
+        `The build changed files under .github or not marked linguist-generated in ${target.base}: ${nonGenerated.slice(0, 10).join(", ")}`,
       )
 
     const blobsDir = join(buildDir, "blobs")
@@ -727,6 +752,24 @@ const readRegularFile = (path: string, maxBytes: number, label: string) =>
       }),
   })
 
+/**
+ * The folder with the built files of `target`. `actions/download-artifact` gives each artifact a
+ * folder of its own name, but puts the files of a single one straight into `buildDir`. The manifest
+ * still has to name this pull request and its commits.
+ */
+const artifactDirOf = (buildDir: string, target: RebuildTarget) =>
+  Effect.promise(async () => {
+    const named = join(buildDir, artifactName(target.number))
+    const exists = (path: string) =>
+      lstat(path).then(
+        () => true,
+        () => false,
+      )
+    return !(await exists(named)) && (await exists(join(buildDir, "manifest.json")))
+      ? buildDir
+      : named
+  })
+
 const readManifest = (artifactDir: string, target: RebuildTarget) =>
   Effect.gen(function* () {
     yield* requirePlainDirectory(artifactDir, `built files for #${target.number}`)
@@ -795,21 +838,21 @@ const commentBuildFailed = (
 const buildCommitFromArtifact = (
   repo: GitRepo,
   target: RebuildTarget,
+  merged: { readonly commit: string },
   buildDir: string,
   message: string,
 ) =>
   Effect.gen(function* () {
-    const artifactDir = join(buildDir, artifactName(target.number))
+    const artifactDir = yield* artifactDirOf(buildDir, target)
     const manifest = yield* readManifest(artifactDir, target)
 
     const manifestPaths = [...manifest.files.map((file) => file.path), ...manifest.deleted]
-    const rejectedPaths = yield* writtenFiles(repo, target.baseSha, manifestPaths)
+    const rejectedPaths = yield* notRebuildable(repo, target.baseSha, manifestPaths)
     if (rejectedPaths.length > 0)
       return yield* fail(
-        `Refusing to change files not marked linguist-generated in ${target.base}: ${rejectedPaths.slice(0, 10).join(", ")}`,
+        `Refusing to change files under .github or not marked linguist-generated in ${target.base}: ${rejectedPaths.slice(0, 10).join(", ")}`,
       )
 
-    const merged = yield* mergePreferOurs(repo, target.headSha, target.baseSha, message)
     const entries: TreeEntry[] = []
     if (manifest.files.length > 0) {
       const blobsDir = join(artifactDir, "blobs")
@@ -837,7 +880,7 @@ const buildCommitFromArtifact = (
     for (const change of finalDiff)
       if (change.status !== "D" && change.mode !== "100644" && change.mode !== "100755")
         return yield* fail(`Resulting tree has a non-regular file: ${change.path}`)
-    const finalRejected = yield* writtenFiles(
+    const finalRejected = yield* notRebuildable(
       repo,
       target.baseSha,
       finalDiff.map((change) => change.path),
@@ -912,13 +955,13 @@ const applyOne = (
       return yield* fail(
         `#${target.number} no longer conflicts with ${target.base} ${target.baseSha}`,
       )
-    const nonGeneratedConflicts = yield* writtenFiles(repo, target.baseSha, attempt.files)
-    if (nonGeneratedConflicts.length > 0)
+    const { blocked, merged } = yield* mergeForRebuild(repo, target, attempt.files, message)
+    if (merged === undefined)
       return yield* fail(
-        `#${target.number} conflicts in non-generated files: ${nonGeneratedConflicts.slice(0, 10).join(", ")}`,
+        `#${target.number} has conflicts in files a build cannot settle: ${blocked.slice(0, 10).join(", ")}`,
       )
 
-    const commit = yield* buildCommitFromArtifact(repo, target, buildDir, message).pipe(
+    const commit = yield* buildCommitFromArtifact(repo, target, merged, buildDir, message).pipe(
       Effect.tapError(() => commentBuildFailed(ctx, target, attempt.files)),
     )
 
