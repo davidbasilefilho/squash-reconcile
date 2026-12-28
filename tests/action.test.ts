@@ -33,6 +33,12 @@ const actions: ReadonlyArray<[string, Record<string, string>]> = [
       RECONCILE_PHASE: "phase",
       RECONCILE_BUILD_COMMAND: "build-command",
       RECONCILE_REBUILDS: "rebuilds",
+      RECONCILE_RELEASE_MERGE_MESSAGE: "release-merge-message",
+      RECONCILE_STABILIZATION_MERGE_MESSAGE: "stabilization-merge-message",
+      RECONCILE_PULL_MERGE_MESSAGE: "pull-merge-message",
+      RECONCILE_CONFLICT_COMMENT: "conflict-comment",
+      RECONCILE_KEPT_COMMENT: "kept-comment",
+      RECONCILE_BUILD_FAILED_NOTE: "build-failed-note",
     },
   ],
   [

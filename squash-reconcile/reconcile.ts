@@ -11,6 +11,7 @@ import {
   readFlag,
   readRepository,
   readToken,
+  reportErrors,
   Usage,
 } from "../src/action.ts"
 import {
@@ -35,21 +36,31 @@ import {
   treeOf,
 } from "../src/git.ts"
 import { type ApiError, makeGitHub, type Pull } from "../src/github.ts"
+import { fillTemplate, readTemplate } from "../src/template.ts"
 import {
   type Branches,
   conflictComment,
   conflictMarker,
   type Context,
   countOf,
+  defaultPullMergeMessage,
+  defaultReleaseMergeMessage,
+  defaultStabilizationMergeMessage,
   type Failure,
   footer,
   ineligible,
   listByFolder,
   type PullOutcome,
+  pullMergeMessage,
   type RebuildTarget,
   ReconcileError,
+  releaseMergeMessage,
   releaseSources,
+  safeName,
   setupDocs,
+  stabilizationMergeMessage,
+  type Texts,
+  withoutNumber,
   writtenFiles,
 } from "./context.ts"
 import {
@@ -187,7 +198,7 @@ export const reconcileReleaseIntoIntegration = (base: Context) =>
         repo,
         target,
         head,
-        `chore: reconcile ${release} into ${integration} after the release squash (#${pull.number})`,
+        releaseMergeMessage(ctx, release, integration, pull.number),
       )
       if ((yield* treeOf(repo, created)) !== (yield* treeOf(repo, target)))
         return yield* fail(`The -s ours merge changed ${integration}'s content; not pushing it`)
@@ -261,7 +272,6 @@ const bringCommit = (
   Effect.gen(function* () {
     const repo = ctx.repo
     const { integration } = ctx.branches
-    const title = `chore: reconcile ${stabilization} into ${integration}`
     const [parent, ...others] = yield* parentsOf(repo, commit)
     if (parent === undefined || others.length > 1)
       return yield* fail(`${stabilization} holds ${commit}, which is neither a squash nor a merge`)
@@ -269,7 +279,8 @@ const bringCommit = (
     if (others.length === 1) {
       if (tree !== (yield* treeOf(repo, parent)))
         return yield* fail(`${stabilization} holds ${commit}, a merge that changes files`)
-      return { tip: yield* mergeOurs(repo, tip, commit, title), brought: undefined }
+      const message = stabilizationMergeMessage(ctx, stabilization, integration)
+      return { tip: yield* mergeOurs(repo, tip, commit, message), brought: undefined }
     }
 
     const pull = (yield* ctx.api.commitPulls(commit)).find(
@@ -283,7 +294,7 @@ const bringCommit = (
       return yield* fail(
         `${stabilization} holds ${commit}, which is not the squash of a pull request into it; it needs a person`,
       )
-    const message = `${title} (#${pull.number})`
+    const message = stabilizationMergeMessage(ctx, stabilization, integration, pull.number)
     if (pull.head.ref === integration && pull.head.repo?.id === pull.base.repo?.id) {
       if (!(yield* isAncestor(repo, pull.head.sha, target)))
         return yield* fail(
@@ -296,7 +307,10 @@ const bringCommit = (
       return { tip: yield* mergeOurs(repo, tip, commit, message), brought: undefined }
     }
     const merged = yield* mergePreferOurs(repo, tip, commit, message)
-    return { tip: merged.commit, brought: { number: pull.number, files: merged.files } }
+    return {
+      tip: merged.commit,
+      brought: { number: pull.number, branch: pull.head.ref, files: merged.files },
+    }
   })
 
 /**
@@ -350,16 +364,26 @@ const finishMerge = (ctx: Context, script: string, merged: string, target: strin
   )
 
 /** The comment on a pull request whose change met other changes on the integration branch. */
-const keptComment = (ctx: Context, change: KeptConflict) => {
+const keptComment = (ctx: Context, change: KeptConflict, branch: string) => {
   const { integration } = ctx.branches
+  const safeBase = safeName(integration)
+  const template = ctx.texts?.keptComment
+  if (template !== undefined)
+    return fillTemplate(template, {
+      base: safeBase,
+      branch: safeName(branch),
+      count: String(change.files.length),
+      files: listByFolder(change.files).join("\n"),
+      run: ctx.runUrl ?? "",
+    })
   return [
-    `### This is in \`${integration}\` too, except for some lines`,
+    `### This is in \`${safeBase}\` too, except for some lines`,
     "",
-    `This and \`${integration}\` did not fit together in **${countOf(change.files.length, "file")}**. What \`${integration}\` had changed there stays. A file that was renamed here may be missing in \`${integration}\`, or there again.`,
+    `This and \`${safeBase}\` did not fit together in **${countOf(change.files.length, "file")}**. What \`${safeBase}\` had changed there stays. A file that was renamed here may be missing in \`${safeBase}\`, or there again.`,
     "",
     ...listByFolder(change.files),
     "",
-    `**Check** that what this pull request fixes is also fixed in \`${integration}\`. If it is not, bring the change there with a pull request.`,
+    `**Check** that what this pull request fixes is also fixed in \`${safeBase}\`. If it is not, bring the change there with a pull request.`,
     "",
     footer(ctx),
   ].join("\n")
@@ -397,7 +421,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
 
       const range = `${target}..${head}`
       const commits = yield* gitOut(repo, ["rev-list", "--first-parent", "--reverse", range])
-      const brought: KeptConflict[] = []
+      const brought: Array<KeptConflict & { readonly branch: string }> = []
       let tip = target
       for (const commit of commits.split("\n")) {
         const step = yield* bringCommit(ctx, stabilization, target, tip, commit)
@@ -414,6 +438,7 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
           `${integration} has no ${afterMergeScript}, so the merged files stay as they are`,
         )
       const kept: KeptConflict[] = []
+      const keptComments: Array<{ readonly change: KeptConflict; readonly branch: string }> = []
       for (const change of brought) {
         // The comment shortens a long list and leaves generated files out; this has them all.
         if (change.files.length > 0)
@@ -421,7 +446,11 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
             `#${change.number} did not fit ${integration} in ${JSON.stringify(change.files)}`,
           )
         const files = yield* writtenFiles(repo, target, change.files)
-        if (files.length > 0) kept.push({ number: change.number, files })
+        if (files.length > 0) {
+          const entry: KeptConflict = { number: change.number, files }
+          kept.push(entry)
+          keptComments.push({ change: entry, branch: change.branch })
+        }
       }
       if (ctx.beforePush !== undefined) yield* ctx.beforePush
 
@@ -429,7 +458,8 @@ export const reconcileStabilizationIntoIntegration = (base: Context) =>
       if (pushed._tag === "Pushed") {
         ctx.heads.set(integration, tip)
         yield* Console.log(`Pushed ${tip}: ${stabilization} is now an ancestor of ${integration}`)
-        for (const change of kept) yield* ctx.api.comment(change.number, keptComment(ctx, change))
+        for (const entry of keptComments)
+          yield* ctx.api.comment(entry.change.number, keptComment(ctx, entry.change, entry.branch))
         return { _tag: "Reconciled", merge: tip, kept } as const satisfies StabilizationOutcome
       }
       if (pushed._tag === "Protected")
@@ -546,7 +576,12 @@ const updatePull = (
       if (yield* isAncestor(repo, target, tip))
         return outcome("up-to-date", `already holds ${targetBranch} ${target}`)
 
-      const message = `Merge branch '${targetBranch}' into ${branch}`
+      const message = pullMergeMessage(
+        ctx.texts?.pullMergeMessage,
+        targetBranch,
+        branch,
+        pull.number,
+      )
       const attemptMerge = yield* merge(repo, tip, target, message)
       let result: "merged" | "ours"
       let commit: string
@@ -819,6 +854,78 @@ export const reconcileIn = (
 const maxSkipPatterns = 50
 const maxSkipPattern = 200
 
+/** Bounds on customizable merge messages, notes and comments. */
+const maxMessageLength = 2000
+const maxNoteLength = 2000
+const maxCommentLength = 65_536
+const commentHeadroom = 100
+
+const messageFields = ["from", "into", "number"]
+const conflictCommentFields = ["base", "branch", "count", "files", "run", "note"]
+const keptCommentFields = ["base", "branch", "count", "files", "run"]
+const buildFailedNoteFields = ["run"]
+const disallowedControl = /(?!\n)\p{Cc}/u
+
+/** Longest folder list `listByFolder` can emit (8 folders of 5 files plus overflow summary). */
+const longestFolderList = listByFolder(
+  Array.from({ length: 9 }, (_, folder) =>
+    Array.from(
+      { length: 6 },
+      (_, file) => `${"d".repeat(205)}-${folder}/${"f".repeat(205)}-${file}`,
+    ),
+  ).flat(),
+).join("\n")
+
+const readMessageTemplate = (
+  inputName: string,
+  envValue: string | undefined,
+  fallback: string,
+  optionalNumber = false,
+) =>
+  Effect.gen(function* () {
+    const raw = envValue ?? ""
+    const value = raw.trim() === "" ? fallback : raw.trimEnd()
+    if (disallowedControl.test(value))
+      return yield* usage(`${inputName} must not contain control characters other than line breaks`)
+    const template = yield* readTemplate(inputName, value, messageFields)
+    const sample = { from: "a".repeat(200), into: "b".repeat(200), number: "9".repeat(20) }
+    const withNumber = fillTemplate(template, sample)
+    if ((withNumber.split("\n", 1)[0] ?? "").trim() === "")
+      return yield* usage(`${inputName} must have a non-empty first line`)
+    if (withNumber.length > maxMessageLength)
+      return yield* usage(
+        `${inputName} can exceed ${maxMessageLength} characters with long branch names; shorten the template`,
+      )
+    if (optionalNumber) {
+      const noNumber = fillTemplate(withoutNumber(template), { ...sample, number: "" })
+      if ((noNumber.split("\n", 1)[0] ?? "").trim() === "")
+        return yield* usage(
+          `${inputName} must have a non-empty first line even when there is no pull request number`,
+        )
+      if (noNumber.length > maxMessageLength)
+        return yield* usage(
+          `${inputName} can exceed ${maxMessageLength} characters with long branch names; shorten the template`,
+        )
+    }
+    return template
+  })
+
+const usage = (detail: string) => Effect.fail(new Usage({ detail }))
+
+const readOptionalTemplate = (
+  inputName: string,
+  envValue: string | undefined,
+  allowed: ReadonlyArray<string>,
+) =>
+  Effect.gen(function* () {
+    const raw = envValue ?? ""
+    if (raw.trim() === "") return undefined
+    const value = raw.trimEnd()
+    if (disallowedControl.test(value))
+      return yield* usage(`${inputName} must not contain control characters other than line breaks`)
+    return yield* readTemplate(inputName, value, allowed)
+  })
+
 /** Which job of a reconcile workflow is running: `reconcile`, `build` or `push`. */
 export type Phase = "reconcile" | "build" | "push"
 
@@ -832,6 +939,7 @@ export interface Inputs {
   readonly buildCommand?: string
   readonly buildTarget?: RebuildTarget
   readonly rebuilds?: ReadonlyArray<RebuildTarget>
+  readonly texts: Texts
   readonly token: string
   readonly repository: string
   readonly runUrl?: string
@@ -842,12 +950,14 @@ export interface Inputs {
  * Reads and checks the inputs from the environment the action sets: `RECONCILE_TOKEN`,
  * `RECONCILE_RELEASE_BRANCH`, `RECONCILE_INTEGRATION_BRANCH`, `RECONCILE_STABILIZATION_BRANCH`,
  * `RECONCILE_SKIP_BRANCHES`, `RECONCILE_REBUILD_GENERATED`, `RECONCILE_PHASE`,
- * `RECONCILE_BUILD_COMMAND`, `RECONCILE_REBUILDS`, and the runner environment (`GITHUB_REF`,
- * `GITHUB_REPOSITORY`, `GITHUB_REF_PROTECTED`, `RUNNER_TEMP`, `GITHUB_RUN_ID`).
+ * `RECONCILE_BUILD_COMMAND`, `RECONCILE_REBUILDS`, `RECONCILE_RELEASE_MERGE_MESSAGE`,
+ * `RECONCILE_STABILIZATION_MERGE_MESSAGE`, `RECONCILE_PULL_MERGE_MESSAGE`,
+ * `RECONCILE_CONFLICT_COMMENT`, `RECONCILE_KEPT_COMMENT`, `RECONCILE_BUILD_FAILED_NOTE`, and the
+ * runner environment (`GITHUB_REF`, `GITHUB_REPOSITORY`, `GITHUB_REF_PROTECTED`, `RUNNER_TEMP`,
+ * `GITHUB_RUN_ID`).
  */
 export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
   Effect.gen(function* () {
-    const usage = (detail: string) => Effect.fail(new Usage({ detail }))
     const input = (name: string, fallback: string) => {
       const value = (env[name] ?? "").trim()
       return value === "" ? fallback : value
@@ -891,6 +1001,82 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       "rebuild-generated",
       input("RECONCILE_REBUILD_GENERATED", "false"),
     )
+
+    const releaseMergeMessageText = yield* readMessageTemplate(
+      "release-merge-message",
+      env["RECONCILE_RELEASE_MERGE_MESSAGE"],
+      defaultReleaseMergeMessage,
+    )
+    const stabilizationMergeMessageText = yield* readMessageTemplate(
+      "stabilization-merge-message",
+      env["RECONCILE_STABILIZATION_MERGE_MESSAGE"],
+      defaultStabilizationMergeMessage,
+      true,
+    )
+    const pullMergeMessageText = yield* readMessageTemplate(
+      "pull-merge-message",
+      env["RECONCILE_PULL_MERGE_MESSAGE"],
+      defaultPullMergeMessage,
+    )
+    const buildFailedNoteText = yield* readOptionalTemplate(
+      "build-failed-note",
+      env["RECONCILE_BUILD_FAILED_NOTE"],
+      buildFailedNoteFields,
+    )
+    const conflictCommentText = yield* readOptionalTemplate(
+      "conflict-comment",
+      env["RECONCILE_CONFLICT_COMMENT"],
+      conflictCommentFields,
+    )
+    const keptCommentText = yield* readOptionalTemplate(
+      "kept-comment",
+      env["RECONCILE_KEPT_COMMENT"],
+      keptCommentFields,
+    )
+    const worstRun = `https://github.com/${"o".repeat(100)}/${"r".repeat(100)}/actions/runs/${"9".repeat(20)}`
+    const worstNote =
+      buildFailedNoteText === undefined
+        ? `The automatic build of the generated files failed in [this run](${worstRun}).`
+        : fillTemplate(buildFailedNoteText, { run: worstRun })
+    if (buildFailedNoteText !== undefined && worstNote.length > maxNoteLength)
+      return yield* usage(
+        `build-failed-note can exceed ${maxNoteLength} characters with a long run address; shorten the template`,
+      )
+    if (conflictCommentText !== undefined) {
+      const worstConflict = `${fillTemplate(conflictCommentText, {
+        base: "a".repeat(200),
+        branch: "b".repeat(203),
+        count: "9999999",
+        files: longestFolderList,
+        run: worstRun,
+        note: worstNote,
+      })}\n<!-- squash-reconcile-conflict:${"0".repeat(16)} -->`
+      if (worstConflict.length > maxCommentLength - commentHeadroom)
+        return yield* usage(
+          `conflict-comment can exceed GitHub's ${maxCommentLength}-character comment limit with a long file list; shorten the template or use {files} once`,
+        )
+    }
+    if (keptCommentText !== undefined) {
+      const worstKept = fillTemplate(keptCommentText, {
+        base: "a".repeat(200),
+        branch: "b".repeat(203),
+        count: "9999999",
+        files: longestFolderList,
+        run: worstRun,
+      })
+      if (worstKept.length > maxCommentLength - commentHeadroom)
+        return yield* usage(
+          `kept-comment can exceed GitHub's ${maxCommentLength}-character comment limit with a long file list; shorten the template or use {files} once`,
+        )
+    }
+    const texts: Texts = {
+      releaseMergeMessage: releaseMergeMessageText,
+      stabilizationMergeMessage: stabilizationMergeMessageText,
+      pullMergeMessage: pullMergeMessageText,
+      ...(conflictCommentText === undefined ? {} : { conflictComment: conflictCommentText }),
+      ...(keptCommentText === undefined ? {} : { keptComment: keptCommentText }),
+      ...(buildFailedNoteText === undefined ? {} : { buildFailedNote: buildFailedNoteText }),
+    }
 
     const ref = env["GITHUB_REF"] ?? ""
     const detectedMode: Mode | undefined =
@@ -945,6 +1131,7 @@ export const readInputs = (env: Readonly<Record<string, string | undefined>>) =>
       branches,
       skip,
       rebuildGenerated,
+      texts,
       token,
       repository,
       tempRoot,
@@ -989,7 +1176,15 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
     if (inputs.phase === "build") {
       const target = inputs.buildTarget!
       yield* withClone(access, inputs.tempRoot, originUrl, (repo) =>
-        buildGenerated(repo, target, inputs.buildCommand!, buildDirFor(inputs.tempRoot)),
+        buildGenerated(
+          repo,
+          target,
+          inputs.buildCommand!,
+          buildDirFor(inputs.tempRoot),
+          inputs.texts.pullMergeMessage === undefined
+            ? undefined
+            : { pullMergeMessage: inputs.texts.pullMergeMessage },
+        ),
       )
       if (output !== "") yield* writeStepOutput(output, "artifact", artifactName(target.number))
       return
@@ -1000,6 +1195,7 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
       branches: inputs.branches,
       skip: inputs.skip,
       rebuildGenerated: inputs.rebuildGenerated,
+      texts: inputs.texts,
       ...(inputs.runUrl === undefined ? {} : { runUrl: inputs.runUrl }),
     }
     if (inputs.phase === "push") {
@@ -1011,13 +1207,5 @@ export const main = (env: Readonly<Record<string, string | undefined>>) =>
     const rebuilds = yield* reconcileIn(inputs.mode, baseCtx, access, inputs.tempRoot, originUrl)
     if (output !== "") yield* writeStepOutput(output, "rebuilds", JSON.stringify(rebuilds))
   }).pipe(
-    Effect.catch((error: Failure | Usage) =>
-      Console.error(`::error::${error._tag}: ${error.message.replace(/\s+/g, " ")}`).pipe(
-        Effect.andThen(
-          Effect.sync(() => {
-            process.exitCode = 1
-          }),
-        ),
-      ),
-    ),
+    Effect.catch((error: Failure | Usage) => reportErrors([`${error._tag}: ${error.message}`])),
   )

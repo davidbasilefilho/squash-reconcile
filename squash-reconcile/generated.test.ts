@@ -660,6 +660,53 @@ describe("build and push phases", () => {
       "The automatic build of the generated files failed",
     )
   })
+
+  test("uses pull-merge-message, build-failed-note and conflict-comment during phase push", async () => {
+    const { box, api, state, base } = await generatedRepo()
+    await g(box.seed, "checkout", "-q", "-b", "pr-bad", base)
+    const badTip = await commit(box.seed, { "dist/bundle.txt": "bad\n" }, "feat: bad")
+    await g(box.seed, "checkout", "-q", "-b", "pr-good", base)
+    const goodTip = await commit(box.seed, { "dist/bundle.txt": "good\n" }, "feat: good")
+    await g(box.seed, "checkout", "-q", "dev")
+    await publish(box)
+    state.pulls = [
+      pullOf({ number: 1, head: "pr-bad", headSha: badTip, base: "next" }),
+      pullOf({ number: 2, head: "pr-good", headSha: goodTip, base: "next" }),
+    ]
+    const rebuilds = await succeeds(
+      reconcileIntegration(contextFor(box, api, { rebuildGenerated: true })),
+    )
+    const goodDir = join(box.buildRoot, artifactName(2))
+    await succeeds(
+      buildGenerated(
+        { dir: box.runner, env },
+        rebuilds[1]!,
+        'echo "a1+good" > dist/bundle.txt',
+        goodDir,
+        localBuild,
+      ),
+    )
+    const ctx = contextFor(box, api, {
+      texts: {
+        pullMergeMessage: "chore: update {into} from {from} (#{number})",
+        buildFailedNote: "Rebuild failed at {run}.",
+        conflictComment: "Conflict {count} on `{branch}` vs `{base}`\n{note}\n{files}",
+      },
+    })
+
+    await failsWith(applyRebuilds(ctx, rebuilds, box.buildRoot))
+    await failsWith(applyRebuilds(ctx, [rebuilds[0]!], box.buildRoot))
+
+    expect(await g(box.remote, "log", "-1", "--format=%s", "pr-good")).toBe(
+      "chore: update pr-good from next (#2)",
+    )
+    const comments = state.comments.get(1) ?? []
+    expect(comments).toHaveLength(1)
+    expect(comments[0]).toContain("Conflict 1 on `pr-bad` vs `next`")
+    expect(comments[0]).toContain("Rebuild failed at https://github.com/o/r/actions/runs/1.")
+    expect(comments[0]).toContain("`bundle.txt`")
+    expect(comments[0]).toContain("<!-- squash-reconcile-conflict:")
+  })
 })
 
 describe("security guards for generated rebuilds", () => {
