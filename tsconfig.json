@@ -18,6 +18,7 @@
     "check-pull-request",
     "apply-settings",
     "clean-branches",
+    "update-fork",
     "src",
     "scripts",
     "tests",

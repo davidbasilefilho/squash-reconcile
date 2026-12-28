@@ -17,8 +17,9 @@ Add the ones your repository needs, each by itself:
 | [`check-pull-request`](docs/check-pull-request.md) | Checks the title of a pull request and, by the rules you set, its branches and its version, and says how to fix everything it finds                                     |
 | [`apply-settings`](docs/apply-settings.md)         | Keeps the merge settings and rulesets of a repository equal to files in the repository, and changes them only after you confirm                                         |
 | [`clean-branches`](docs/clean-branches.md)         | Lists branches that finished work left behind and, when turned on, deletes only the ones whose tip matches a merged pull request into the default or a protected branch |
+| [`update-fork`](docs/update-fork.md)               | Keeps a fork carrying its own patches up to date with the original, tests each composed version and moves the branch you run only when it passes                        |
 
-`release` and `check-pull-request` work with the token every workflow already has. `squash-reconcile` needs a GitHub App of your own, because that token may not push to a protected branch and its pushes start no checks.
+`release`, `check-pull-request` and `clean-branches` work with the token every workflow already has. `squash-reconcile` needs a GitHub App of your own, because that token may not push to a protected branch and its pushes start no checks. `apply-settings` needs another one, because the permission it uses is too strong to share, and `update-fork` needs a token that may change workflow files when the original changes its own.
 
 An action knows nothing about your project. When one repository needs something more, it keeps that in a script of its own, and the action finds it there.
 
