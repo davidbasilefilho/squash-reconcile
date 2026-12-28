@@ -21,13 +21,7 @@ import {
   versionAt,
   type VersionFailure,
 } from "../src/version.ts"
-import {
-  commitCount,
-  makeReleases,
-  type ReleaseFields,
-  type Releases,
-  type Tag,
-} from "./releases.ts"
+import { makeReleases, type ReleaseFields, type Releases, type Tag } from "./releases.ts"
 
 /** The release cannot be made without changing something that is published. */
 export class ReleaseError extends Data.TaggedError("ReleaseError")<{ readonly detail: string }> {
@@ -209,7 +203,7 @@ const findFiles = (workspace: string, patterns: ReadonlyArray<string>) =>
  */
 const developmentVersion = (releases: Releases, inputs: Inputs, version: string) =>
   Effect.gen(function* () {
-    const { commit, prereleaseFormat, repository, token } = inputs
+    const { commit, prereleaseFormat } = inputs
     let date = ""
     let time = ""
     if (prereleaseFormat.includes("{date}") || prereleaseFormat.includes("{time}")) {
@@ -219,7 +213,7 @@ const developmentVersion = (releases: Releases, inputs: Inputs, version: string)
       time = rest.slice(0, 8).replaceAll(":", "-")
     }
     const number = prereleaseFormat.includes("{number}")
-      ? String(yield* commitCount(repository, token, commit))
+      ? String(yield* releases.commitCount(commit))
       : ""
     const suffix = fillTemplate(prereleaseFormat, {
       date,
@@ -318,7 +312,7 @@ const reportLeftovers = (releases: Releases, tag: string, own: number) =>
 export const release = (client: GitHubClient, inputs: Inputs) =>
   Effect.gen(function* () {
     const { commit, prerelease, tagPrefix } = inputs
-    const releases = makeReleases(client)
+    const releases = makeReleases(client, inputs.repository)
     const files = yield* findFiles(inputs.workspace, inputs.files)
     const version = yield* releaseVersion(client, releases, inputs)
     const tag = `${tagPrefix}${version}`

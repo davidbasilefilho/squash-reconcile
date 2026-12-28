@@ -100,16 +100,24 @@ jobs:
         with:
           token: not-a-token
           scopes: "?"
+      - name: Run apply-settings for a mode that is none
+        id: apply-settings
+        continue-on-error: true
+        uses: ./apply-settings
+        with:
+          token: not-a-token
+          mode: none
       - name: Require each program to have started and refused
         env:
-          OUTCOMES: ${{ steps.squash-reconcile.outcome }} ${{ steps.release.outcome }} ${{ steps.check-pull-request.outcome }}
+          OUTCOMES: ${{ steps.squash-reconcile.outcome }} ${{ steps.release.outcome }} ${{ steps.check-pull-request.outcome }} ${{ steps.apply-settings.outcome }}
           RELEASE_VERSION: none
           CHECK_TITLE: "true"
           CHECK_SCOPES: "?"
+          SETTINGS_MODE: none
           RECONCILE_RELEASE_BRANCH: not-pushed/release
           RECONCILE_INTEGRATION_BRANCH: not-pushed/integration
         run: |
-          test "$OUTCOMES" = "failure failure failure"
+          test "$OUTCOMES" = "failure failure failure failure"
           test ! -e node_modules/eslint-plugin-jsdoc
           output="$(bun --no-env-file squash-reconcile/main.ts 2>&1)" && exit 1
           echo "$output" | grep -F "run the action on pushes to those two branches only"
@@ -117,3 +125,5 @@ jobs:
           echo "$output" | grep -F "version must be a version such as 1.2.3"
           output="$(bun --no-env-file check-pull-request/main.ts 2>&1)" && exit 1
           echo "$output" | grep -F "A scope has only lowercase letters"
+          output="$(bun --no-env-file apply-settings/main.ts 2>&1)" && exit 1
+          echo "$output" | grep -F "mode must be plan or apply"

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
 
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 
-import { makeGitHub } from "./github.ts"
+import { makeClient, makeGitHub } from "./github.ts"
 
 interface Seen {
   readonly method: string
@@ -35,12 +35,14 @@ const stub = (routes: (seen: Seen) => { status: number; body: unknown } | undefi
     },
   })
   servers.push(server)
-  const api = makeGitHub({
+  const options = {
     repository: "o/r",
     token: "secret-token",
     baseUrl: `http://127.0.0.1:${server.port}`,
-  })
-  return { api, seen }
+  }
+  const api = makeGitHub(options)
+  const client = makeClient(options)
+  return { api, client, seen }
 }
 
 const pull = (number: number) => ({
@@ -100,5 +102,44 @@ describe("the GitHub client", () => {
     const pulls = await Effect.runPromise(api.mergedPulls("dev"))
 
     expect(pulls.map(({ number }) => number)).toEqual([2])
+  })
+
+  test("posts a GraphQL query with its variables and decodes data", async () => {
+    const { client, seen } = stub(() => ({
+      status: 200,
+      body: { data: { repository: { deleteBranchOnMerge: true } } },
+    }))
+    const schema = Schema.Struct({
+      repository: Schema.Struct({ deleteBranchOnMerge: Schema.Boolean }),
+    })
+
+    const data = await Effect.runPromise(
+      client.graphql(schema, "query($owner: String!) { repository { deleteBranchOnMerge } }", {
+        owner: "o",
+      }),
+    )
+
+    expect(data).toEqual({ repository: { deleteBranchOnMerge: true } })
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.method).toBe("POST")
+    expect(seen[0]?.path).toBe("/graphql")
+    expect(seen[0]?.authorization).toBe("Bearer secret-token")
+    expect(JSON.parse(seen[0]?.body ?? "{}")).toEqual({
+      query: "query($owner: String!) { repository { deleteBranchOnMerge } }",
+      variables: { owner: "o" },
+    })
+  })
+
+  test("turns a GraphQL errors array into an error that names its message", async () => {
+    const { client } = stub(() => ({
+      status: 200,
+      body: { data: null, errors: [{ message: "Field does not exist" }] },
+    }))
+
+    const error = await Effect.runPromise(
+      Effect.flip(client.graphql(Schema.Unknown, "query { nope }")),
+    )
+
+    expect(error.message).toContain("POST /graphql failed: Field does not exist")
   })
 })
